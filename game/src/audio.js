@@ -133,6 +133,11 @@ export function createAudio() {
     blip(392, 0.09, 'square', 0.045);
     blip(330, 0.09, 'square', 0.045, null, 0.1);
   }
+  // Entering lift: a soft rising figure, the sound of free altitude.
+  function thermal() {
+    blip(523, 0.22, 'sine', 0.07, 784);
+    blip(784, 0.3, 'triangle', 0.06, 1046, 0.09);
+  }
   function lowFuel() {
     blip(587, 0.12, 'triangle', 0.09);
     blip(587, 0.12, 'triangle', 0.09, null, 0.16);
@@ -155,6 +160,6 @@ export function createAudio() {
 
   return {
     ensure, setFlight, ring, land, butter, scrape, crash, drop,
-    delivered, stall, lowFuel, complete, toggleMute,
+    delivered, stall, thermal, lowFuel, complete, toggleMute,
   };
 }

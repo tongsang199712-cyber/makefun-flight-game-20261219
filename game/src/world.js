@@ -2,7 +2,7 @@
 // (thrust, drag, coordinated turns, the stall), a veering sea breeze with gusts, ring
 // and parcel scoring with streaks, graded landings, fuel and hull damage — and returns
 // event flags the presentation layer turns into sound, popups and camera shake.
-import { GRAVITY, LANDING, MISSIONS, PARCEL, PLANE, RING, SCORING, SEA_LEVEL, WIND, WORLD } from './config.js';
+import { GRAVITY, LANDING, MISSIONS, PARCEL, PLANE, RING, SCORING, SEA_LEVEL, THERMAL, WIND, WORLD } from './config.js';
 import { RUNWAY, heightAt, onRunway, runwayAlignment } from './terrain.js';
 
 export const EVENT_RING = 1;
@@ -19,6 +19,7 @@ export const EVENT_REFUELLED = 1024;
 export const EVENT_STALL_WARN = 2048; // buffet zone: the horn sounds before the break
 export const EVENT_LOW_FUEL = 4096;
 export const EVENT_BUTTER = 8192; // a greaser landing, worth its own chime
+export const EVENT_THERMAL = 16384; // entered rising air: the island is lifting you
 
 function wrapAngle(a) {
   return ((a + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
@@ -77,6 +78,54 @@ function parcelTargets(random, count) {
   return targets;
 }
 
+// Thermals are seeded along the mission course so the lift sits where the
+// flying happens: beside alternate rings (or delivery fields), offset to one
+// side so the pilot chooses between the direct line and the free climb. Two
+// more stand over the bay and the ridge for free-flight wandering. Placement
+// uses only the mission geometry, so a seed always grows the same columns.
+function thermalField(random, rings, targets) {
+  const thermals = [];
+  const anchors = rings.length > 0 ? rings : targets;
+  for (let i = 1; i < anchors.length && thermals.length < THERMAL.count - 2; i += 2) {
+    const a = anchors[i];
+    const side = i % 4 === 1 ? 1 : -1;
+    // Sit just off the approach axis, a couple of hundred metres before the
+    // gate: a pilot lined up early rides the lift in, a pilot cutting the
+    // corner misses it. For delivery fields, offset upwind of the target.
+    const fx = a.heading !== undefined ? Math.sin(a.heading) : 0;
+    const fz = a.heading !== undefined ? -Math.cos(a.heading) : -1;
+    const rx = a.heading !== undefined ? Math.cos(a.heading) : 1;
+    const rz = a.heading !== undefined ? Math.sin(a.heading) : 0;
+    thermals.push({
+      x: clamp(a.x - fx * 195 + rx * 55 * side + random.range(-25, 25), -3200, 3200),
+      z: clamp(a.z - fz * 195 + rz * 55 * side + random.range(-25, 25), -3200, 3200),
+      radius: THERMAL.radius * random.range(0.85, 1.2),
+      strength: THERMAL.strength * random.range(0.85, 1.15),
+      phase: random.range(0, Math.PI * 2),
+    });
+  }
+  thermals.push({ x: -1650, z: 1650, radius: THERMAL.radius * 1.25, strength: THERMAL.strength * 0.9, phase: 1.7 });
+  thermals.push({ x: 520, z: -1050, radius: THERMAL.radius, strength: THERMAL.strength * 1.05, phase: 4.1 });
+  return thermals;
+}
+
+// Lift from every column at a point: strongest at the core, fading with
+// distance, with height (columns top out), and near the ground where the
+// rising air has not organised yet. Pure function of position — the renderer
+// draws the same columns the physics feels.
+export function thermalLiftAt(thermals, x, y, z) {
+  let lift = 0;
+  for (const t of thermals) {
+    const d = Math.hypot(x - t.x, z - t.z);
+    if (d >= t.radius) continue;
+    const core = 1 - d / t.radius;
+    const heightFade = clamp((THERMAL.top - y) / 140, 0, 1);
+    const groundFade = clamp(y / 26, 0, 1);
+    lift += t.strength * core * core * (3 - 2 * core) * heightFade * groundFade;
+  }
+  return lift;
+}
+
 export function createWorld(random) {
   const state = {
     seed: random.seed,
@@ -88,7 +137,8 @@ export function createWorld(random) {
     score: 0, time: 0, airborneTime: 0,
     grounded: true, crashed: false, crashCause: '',
     complete: false, stalled: false, stallWarning: false,
-    rings: [], targets: [], parcels: [], birds: [],
+    rings: [], targets: [], parcels: [], birds: [], thermals: [],
+    thermalLift: 0, thermalAnnouncedAt: -99,
     nextRing: 0, parcelsDropped: 0, landings: 0,
     threadStreak: 0, // consecutive threaded rings, feeds the streak bonus
     windX: 0, windZ: 0, windSpeed: 0, windHeading: WIND.baseHeading, gust: 0,
@@ -113,6 +163,9 @@ export function createWorld(random) {
     state.parcels = [];
     state.parcelsDropped = 0;
     state.threadStreak = 0;
+    state.thermals = thermalField(random, state.rings, state.targets);
+    state.thermalLift = 0;
+    state.thermalAnnouncedAt = -99;
   }
 
   function reset(missionIndex) {
@@ -284,6 +337,7 @@ export function createWorld(random) {
   }
 
   function stepGround(dt, input, events) {
+    state.thermalLift = 0;
     const thrust = state.fuel > 0 ? state.throttle * PLANE.thrustAccel : 0;
     state.speed += (thrust - PLANE.dragQuad * state.speed * state.speed - 0.6) * dt;
     if (state.throttle < 0.05) state.speed -= 4.5 * dt; // brakes and rolling drag
@@ -393,7 +447,18 @@ export function createWorld(random) {
     }
     const fwd = forwardVector();
     const liftSink = state.stalled ? -7.5 : -Math.max(0, (PLANE.stallSpeed + 6 - state.speed)) * 0.22;
-    state.vy = fwd.y * state.speed + liftSink;
+    // Rising air adds its climb on top of whatever the wing is doing. It
+    // cannot save a stall (the nose still drops), but flown level it is a
+    // free elevator: circle in the core, throttle back, watch fuel last.
+    const wasLift = state.thermalLift;
+    state.thermalLift = thermalLiftAt(state.thermals, state.x, state.y, state.z);
+    if (state.thermalLift >= THERMAL.announceAt && wasLift < THERMAL.announceAt
+      && state.time - state.thermalAnnouncedAt > THERMAL.announceCooldown) {
+      state.thermalAnnouncedAt = state.time;
+      announce('THERMAL +LIFT — RIDE IT');
+      events |= EVENT_THERMAL;
+    }
+    state.vy = fwd.y * state.speed + liftSink + state.thermalLift;
     state.x += (fwd.x * state.speed + state.windX) * dt;
     state.z += (fwd.z * state.speed + state.windZ) * dt;
     state.y += state.vy * dt;

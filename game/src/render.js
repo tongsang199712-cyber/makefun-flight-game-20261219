@@ -3,7 +3,7 @@
 // glitter path on the bay, foam edges the beaches, clouds throw soft shadows, and
 // the aeroplane casts a shadow of its own so height above ground reads at a glance.
 import { PALETTE, RING, SEA_LEVEL, VIEW, WORLD } from './config.js';
-import { RUNWAY, biomeAt, cloudField, heightAt, scatterScenery } from './terrain.js';
+import { RUNWAY, cloudField, heightAt, scatterScenery } from './terrain.js';
 import { fractalNoise, hash2 } from './random.js';
 import { EVENT_CRASH, EVENT_LAND, EVENT_RING, EVENT_SCRAPE, EVENT_THREAD } from './world.js';
 
@@ -16,8 +16,11 @@ export const CAMERA_CHASE = 'chase';
 export const CAMERA_COCKPIT = 'cockpit';
 
 const FOCAL = VIEW.focal;
-const ROWS = 64;
-const COLS = 52;
+// Mesh density: fine enough that colour can be interpolated corner to corner
+// (see drawTerrain) instead of stamping one flat tile per cell — the island
+// shades like land, not like a checkerboard.
+const ROWS = 80;
+const COLS = 64;
 // The sun sits low in the north-west; terrain shading, water glitter and the sky
 // disc all agree on this one direction.
 const SUN_DIR = { x: -0.55, y: 0.34, z: -0.76 };
@@ -53,6 +56,37 @@ function shade(color, f) {
 function fogged(color, dist) {
   const t = clamp((dist - WORLD.fogNear) / (WORLD.fogFar - WORLD.fogNear), 0, 1);
   return t <= 0 ? color : mixColor(toHex(color), PALETTE.horizon, t * 0.85);
+}
+
+// RGB-array colour math for the terrain hot path: thousands of corners a
+// frame cannot afford hex-string parsing, so palette entries are parsed
+// once and everything downstream stays numeric.
+const PAL_RGB = new Map();
+function palRgb(hex) {
+  let rgb = PAL_RGB.get(hex);
+  if (!rgb) {
+    rgb = parseHex(hex);
+    PAL_RGB.set(hex, rgb);
+  }
+  return rgb;
+}
+function mixRgb(a, b, t) {
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * t),
+    Math.round(a[1] + (b[1] - a[1]) * t),
+    Math.round(a[2] + (b[2] - a[2]) * t),
+  ];
+}
+function shadeRgb(rgb, f) {
+  return [
+    clamp(Math.round(rgb[0] * f), 0, 255),
+    clamp(Math.round(rgb[1] * f), 0, 255),
+    clamp(Math.round(rgb[2] * f), 0, 255),
+  ];
+}
+function fogRgb(rgb, dist) {
+  const t = clamp((dist - WORLD.fogNear) / (WORLD.fogFar - WORLD.fogNear), 0, 1);
+  return t <= 0 ? rgb : mixRgb(rgb, palRgb(PALETTE.horizon), t * 0.85);
 }
 
 export function createRenderer(canvas, seed) {
@@ -96,11 +130,15 @@ export function createRenderer(canvas, seed) {
   }
 
   // Soft cloud shadow: how much the nearest cloud dims a ground point. Cheap radial
-  // falloff per cloud; the mesh calls it once per cell.
+  // falloff per cloud; the mesh calls it once per corner, so the caller
+  // pre-filters to clouds near the camera (frameClouds, drift precomputed)
+  // once per frame.
+  let frameClouds = [];
   function cloudShadowAt(x, z, time) {
     let dim = 0;
-    for (const cloud of clouds) {
-      const dx = x - cloudDriftX(cloud, time);
+    for (const entry of frameClouds) {
+      const cloud = entry.cloud;
+      const dx = x - entry.x;
       const dz = z - cloud.z;
       const r = cloud.scale * 1.15;
       const d2 = dx * dx + dz * dz;
@@ -234,73 +272,121 @@ export function createRenderer(canvas, seed) {
     }
   }
 
-  function biomeColor(biome, slope, x, z) {
+  function biomeColorRgb(biome, slope, x, z) {
     // Steep ground sheds its vegetation: grass and forest blend toward bare
     // cliff as the slope rises, so hillsides read as landform instead of one
-    // flat green wall. Gentle lowland gets sun-cured dry patches from a
-    // low-frequency noise, breaking the uniform green at a glance.
+    // flat green wall. All variation comes from smooth noise, never per-cell
+    // hashing: with corner-interpolated quads the colour field is continuous,
+    // so meadows drift between greens the way real pasture does.
     const cliffBlend = clamp((slope - 0.42) / 0.5, 0, 1);
+    const cliff = palRgb(PALETTE.cliff);
     switch (biome) {
-      case 'deep': return PALETTE.waterDeep;
-      case 'shallow': return PALETTE.waterShallow;
-      case 'lagoon': return PALETTE.waterLagoon;
-      case 'sand': return PALETTE.sand;
+      case 'sand': {
+        const grain = fractalNoise(x / 150, z / 150, seed + 6, 2);
+        return shadeRgb(palRgb(PALETTE.sand), 0.94 + grain * 0.1);
+      }
       case 'forest': {
-        const base = shade(PALETTE.forest, 0.9 + hash2(Math.floor(x / 60), Math.floor(z / 60), seed) * 0.25);
-        return cliffBlend > 0 ? mixColor(base, PALETTE.cliff, cliffBlend * 0.75) : base;
+        const canopy = fractalNoise(x / 280, z / 280, seed, 3);
+        const base = shadeRgb(palRgb(PALETTE.forest), 0.84 + canopy * 0.34);
+        return cliffBlend > 0 ? mixRgb(base, cliff, cliffBlend * 0.75) : base;
       }
       case 'rock': {
-        // Strata: alternating bands and cell patchiness so a big cliff face
-        // reads as layered stone, not one flat wall of grey.
-        const band = Math.sin((x * 0.11 + z * 0.07)) * 0.5 + 0.5;
-        const patch = hash2(Math.floor(x / 46), Math.floor(z / 46), seed + 17);
-        return mixColor(shade(PALETTE.rock, 0.8 + band * 0.22 + patch * 0.14), PALETTE.cliff, patch * 0.35);
+        // Strata: alternating bands softened by smooth patchiness so a big
+        // cliff face reads as layered stone, not one flat wall of grey.
+        const band = Math.sin((x * 0.05 + z * 0.033)) * 0.5 + 0.5;
+        const patch = fractalNoise(x / 210, z / 210, seed + 17, 2);
+        return mixRgb(shadeRgb(palRgb(PALETTE.rock), 0.82 + band * 0.2 + patch * 0.14), cliff, patch * 0.35);
       }
-      case 'snow': return PALETTE.snow;
+      case 'snow': {
+        const drift = fractalNoise(x / 320, z / 320, seed + 9, 2);
+        return shadeRgb(palRgb(PALETTE.snow), 0.94 + drift * 0.08 - slope * 0.05);
+      }
       case 'grassHigh': {
-        const base = shade(PALETTE.grassHigh, 0.92 + hash2(Math.floor(x / 90), Math.floor(z / 90), seed + 2) * 0.16);
-        return cliffBlend > 0 ? mixColor(base, PALETTE.cliff, cliffBlend * 0.8) : base;
+        const base = shadeRgb(palRgb(PALETTE.grassHigh), 0.9 + fractalNoise(x / 340, z / 340, seed + 2, 2) * 0.18);
+        return cliffBlend > 0 ? mixRgb(base, cliff, cliffBlend * 0.8) : base;
       }
       default: {
-        const mow = (Math.floor(x / 64) + Math.floor(z / 64)) % 2 === 0 ? 1.018 : 0.982;
-        let base = shade(PALETTE.grassLow, mow * (0.96 + hash2(Math.floor(x / 70), Math.floor(z / 70), seed + 4) * 0.09));
+        // Lowland meadow: a broad two-tone drift between the low and high
+        // greens, sun-cured dry patches on top, and a fine grain so close
+        // ground never looks airbrushed flat.
+        const meadow = fractalNoise(x / 650, z / 650, seed + 4, 2);
+        let base = mixRgb(palRgb(PALETTE.grassLow), palRgb(PALETTE.grassHigh), meadow * 0.45);
+        base = shadeRgb(base, 0.95 + fractalNoise(x / 190, z / 190, seed + 12, 2) * 0.1);
         const dry = fractalNoise(x / 420, z / 420, seed + 31, 2);
-        if (dry > 0.52) base = mixColor(base, PALETTE.grassDry, clamp((dry - 0.52) / 0.3, 0, 1) * 0.55);
-        return cliffBlend > 0 ? mixColor(base, PALETTE.cliff, cliffBlend * 0.8) : base;
+        if (dry > 0.52) base = mixRgb(base, palRgb(PALETTE.grassDry), clamp((dry - 0.52) / 0.3, 0, 1) * 0.55);
+        return cliffBlend > 0 ? mixRgb(base, cliff, cliffBlend * 0.8) : base;
       }
     }
   }
 
   // Water colour: depth blend, travelling wave bands, foam where the seabed shelves
   // into the beach, and the sun's glitter path where the view aligns with the sun.
-  function waterColor(cam, cx, cz, ch, time) {
+  function waterColorRgb(cam, cx, cz, ch, time) {
     const depthBlend = clamp(-ch / 22, 0, 1);
-    let base = mixColor(PALETTE.waterShallow, PALETTE.waterDeep, depthBlend);
-    if (ch > -5) base = mixColor(base, PALETTE.waterLagoon, clamp((5 + ch) / 5, 0, 1) * 0.35);
+    let base = mixRgb(palRgb(PALETTE.waterShallow), palRgb(PALETTE.waterDeep), depthBlend);
+    if (ch > -5) base = mixRgb(base, palRgb(PALETTE.waterLagoon), clamp((5 + ch) / 5, 0, 1) * 0.35);
     const wave = Math.sin((cx * 0.6 + cz * 0.8) / 46 - time * 1.7) * 0.5 + Math.sin((cx - cz) / 130 + time * 0.7) * 0.5;
-    base = shade(base, 1 + wave * 0.045);
-    // Glitter: cells lying along the sun's azimuth from the camera catch the light.
+    base = shadeRgb(base, 1 + wave * 0.045);
+    // Glitter: water lying along the sun's azimuth from the camera catches
+    // the light. A broad warm lift under the sparkle keeps the path visible
+    // even where individual glints fall between mesh cells.
     const dx = cx - cam.pos.x;
     const dz = cz - cam.pos.z;
     const len = Math.hypot(dx, dz) || 1;
     const align = (dx / len) * SUN_DIR.x + (dz / len) * SUN_DIR.z;
-    if (align > 0.86) {
-      const sparkle = hash2(Math.floor(cx / 16), Math.floor(cz / 16) + Math.floor(time * 2.2), seed + 8);
-      const strength = (align - 0.86) / 0.14;
-      if (sparkle > 0.72) base = mixColor(base, PALETTE.sunGlitter, strength * (sparkle - 0.72) * 2.4);
+    if (align > 0.78) {
+      const strength = (align - 0.78) / 0.22;
+      base = mixRgb(base, palRgb(PALETTE.sunGlitter), strength * strength * 0.22);
+      const sparkle = hash2(Math.floor(cx / 9), Math.floor(cz / 9) + Math.floor(time * 2.6), seed + 8);
+      if (sparkle > 0.68) base = mixRgb(base, palRgb(PALETTE.sunGlitter), strength * (sparkle - 0.68) * 2.6);
     }
     // Foam: a breathing white edge where depth shallows toward the sand.
     if (ch > -1.6) {
       const foamPulse = 0.5 + 0.5 * Math.sin(time * 1.4 + (cx + cz) / 90);
-      base = mixColor(base, PALETTE.foam, clamp((ch + 1.6) / 1.6, 0, 1) * (0.35 + foamPulse * 0.4));
+      base = mixRgb(base, palRgb(PALETTE.foam), clamp((ch + 1.6) / 1.6, 0, 1) * (0.35 + foamPulse * 0.4));
     }
     return base;
   }
 
+  // Land biome from cached height and mesh slope. Mirrors terrain.js biomeAt
+  // thresholds, but reads only the renderer's cached lattice: calling the
+  // raw heightfield per mesh corner would cost more than the drawing.
+  function biomeCached(wx, wz, h, slope) {
+    if (h < 4) return 'sand';
+    if (h > 190) return slope > 0.55 ? 'rock' : 'snow';
+    if (slope > 0.62) return 'rock';
+    if (h > 10 && fractalNoise(wx / 520, wz / 520, seed + 41, 2) > 0.58) return 'forest';
+    return h > 70 ? 'grassHigh' : 'grassLow';
+  }
+
+  // Colour at one mesh corner as [r, g, b]: biome or water, sun and
+  // cloud-shadow lighting, distance haze. Evaluated per corner so each quad
+  // can interpolate between its corners instead of stamping a flat tile.
+  function cornerColor(cam, wx, wz, h, slope, dist, time) {
+    let rgb;
+    if (h < SEA_LEVEL) {
+      rgb = waterColorRgb(cam, wx, wz, h, time);
+    } else {
+      rgb = biomeColorRgb(biomeCached(wx, wz, h, slope), slope, wx, wz);
+      // Wet sand darkens right at the waterline, tying beach to foam.
+      if (h < 1.1) rgb = mixRgb(rgb, palRgb('#c9b183'), 0.35);
+    }
+    const sunShade = clamp(1.07 - slope * 0.5, 0.64, 1.13);
+    const shadowDim = 1 - cloudShadowAt(wx, wz, time);
+    return fogRgb(shadeRgb(rgb, sunShade * shadowDim), dist);
+  }
+
+  function rgbCss(rgb) {
+    return `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+  }
+
   function drawTerrain(state, cam, time) {
+    frameClouds = clouds
+      .map((cloud) => ({ cloud, x: cloudDriftX(cloud, time) }))
+      .filter((entry) => Math.hypot(entry.x - cam.pos.x, entry.cloud.z - cam.pos.z) < 3800);
     const grid = [];
     for (let r = 0; r <= ROWS; r += 1) {
-      const dist = 24 * Math.pow(1.085, r);
+      const dist = 24 * Math.pow(1.062, r);
       const halfW = dist * 1.45;
       const row = [];
       for (let c = 0; c <= COLS; c += 1) {
@@ -310,9 +396,23 @@ export function createRenderer(canvas, seed) {
         const h = heightCached(wx, wz);
         const wy = Math.max(h, SEA_LEVEL);
         const p = project(cam, wx, wy, wz);
-        row.push({ p, wx, wz, h, dist });
+        row.push({ p, wx, wz, h, dist, color: null });
       }
       grid.push(row);
+    }
+    // Slopes from mesh neighbours (free: the heights are already here), then
+    // one colour per corner.
+    for (let r = 0; r <= ROWS; r += 1) {
+      for (let c = 0; c <= COLS; c += 1) {
+        const pt = grid[r][c];
+        if (!pt.p) continue;
+        const right = grid[r][Math.min(c + 1, COLS)];
+        const down = grid[Math.min(r + 1, ROWS)][c];
+        const stepX = Math.max(8, Math.hypot(right.wx - pt.wx, right.wz - pt.wz));
+        const stepZ = Math.max(8, Math.hypot(down.wx - pt.wx, down.wz - pt.wz));
+        const slope = Math.hypot((right.h - pt.h) / stepX, (down.h - pt.h) / stepZ);
+        pt.color = cornerColor(cam, pt.wx, pt.wz, pt.h, slope, pt.dist, time);
+      }
     }
     for (let r = ROWS - 1; r >= 0; r -= 1) {
       for (let c = 0; c < COLS; c += 1) {
@@ -321,28 +421,80 @@ export function createRenderer(canvas, seed) {
         const d = grid[r + 1][c + 1];
         const e = grid[r + 1][c];
         if (!a.p || !b.p || !d.p || !e.p) continue;
-        const cx = (a.wx + d.wx) / 2;
-        const cz = (a.wz + d.wz) / 2;
-        const ch = (a.h + d.h) / 2;
-        const slope = Math.abs(d.h - a.h) / Math.max(1, d.dist - a.dist);
-        let color;
-        if (ch < SEA_LEVEL) {
-          color = waterColor(cam, cx, cz, ch, time);
+        // Interpolate colour along the quad's diagonal where the corners
+        // actually differ (coastlines, cliff edges, shadow borders):
+        // neighbouring quads share corner colours, so the field stays
+        // continuous and the mesh grid disappears into the landform. Where
+        // the corners agree, a flat fill of their average is the same
+        // picture for a fraction of the raster cost.
+        const delta = Math.max(
+          Math.abs(a.color[0] - d.color[0]),
+          Math.abs(a.color[1] - d.color[1]),
+          Math.abs(a.color[2] - d.color[2]),
+          Math.abs(b.color[0] - e.color[0]),
+          Math.abs(b.color[1] - e.color[1]),
+          Math.abs(b.color[2] - e.color[2]),
+        );
+        // Water gets gradients at a lower threshold: its wave shading is
+        // subtle per corner, and flat steps there read as a grid on the sea.
+        const threshold = (a.h < SEA_LEVEL && d.h < SEA_LEVEL) ? 5 : 13;
+        if (delta > threshold) {
+          const grad = ctx.createLinearGradient(a.p.x, a.p.y, d.p.x, d.p.y);
+          grad.addColorStop(0, rgbCss(a.color));
+          grad.addColorStop(1, rgbCss(d.color));
+          ctx.fillStyle = grad;
         } else {
-          color = biomeColor(biomeAt(cx, cz, seed), slope, cx, cz);
-          // Wet sand darkens right at the waterline, tying beach to foam.
-          if (ch < 1.1) color = mixColor(toHex(color), '#c9b183', 0.35);
+          ctx.fillStyle = rgbCss([
+            Math.round((a.color[0] + b.color[0] + d.color[0] + e.color[0]) / 4),
+            Math.round((a.color[1] + b.color[1] + d.color[1] + e.color[1]) / 4),
+            Math.round((a.color[2] + b.color[2] + d.color[2] + e.color[2]) / 4),
+          ]);
         }
-        const sunShade = clamp(1.06 - slope * 0.55, 0.62, 1.12);
-        const shadowDim = 1 - cloudShadowAt(cx, cz, time);
-        const lit = color.startsWith('#') ? shade(color, sunShade * shadowDim) : shade(color, shadowDim);
-        ctx.fillStyle = fogged(lit, a.dist);
         ctx.beginPath();
         ctx.moveTo(a.p.x, a.p.y);
         ctx.lineTo(b.p.x, b.p.y);
         ctx.lineTo(d.p.x, d.p.y);
         ctx.lineTo(e.p.x, e.p.y);
         ctx.closePath();
+        ctx.fill();
+        // Stroke the same paint over the edges: antialiasing otherwise
+        // leaves hairline seams between quads that read as a wireframe.
+        ctx.strokeStyle = ctx.fillStyle;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    }
+    void state;
+  }
+
+  // The sun's glitter path, drawn as shimmering dashes on the water along the
+  // sun's azimuth: a bright road from the horizon to the aeroplane that no
+  // mesh resolution can wash out. Flicker is hashed on time, so the path
+  // dances without ever touching Math.random.
+  function drawSunGlitter(cam, time) {
+    const az = Math.hypot(SUN_DIR.x, SUN_DIR.z) || 1;
+    const sx = SUN_DIR.x / az;
+    const sz = SUN_DIR.z / az;
+    const rx = -sz;
+    const rz = sx;
+    const tick = Math.floor(time * 3);
+    for (let i = 0; i < 46; i += 1) {
+      const dist = 130 * Math.pow(1.085, i);
+      const spread = 12 + dist * 0.045;
+      for (let j = 0; j < 3; j += 1) {
+        const h1 = hash2(i * 7 + j, tick, seed + 51);
+        if (h1 < 0.34) continue;
+        const lateral = (hash2(i * 3 + j, tick + 9, seed + 53) - 0.5) * 2 * spread;
+        const wx = cam.pos.x + sx * dist + rx * lateral;
+        const wz = cam.pos.z + sz * dist + rz * lateral;
+        if (heightCached(wx, wz) >= SEA_LEVEL - 0.5) continue;
+        const p = project(cam, wx, SEA_LEVEL + 0.4, wz);
+        if (!p) continue;
+        const w = clamp(p.scale * (2.2 + h1 * 3.4), 1.5, 46);
+        const fade = clamp(1.15 - dist / 4200, 0.15, 1);
+        ctx.fillStyle = `rgba(255,233,176,${(0.16 + h1 * 0.4) * fade})`;
+        ctx.beginPath();
+        ctx.ellipse(p.x, p.y, w, Math.max(0.8, w * 0.16), 0, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -451,6 +603,35 @@ export function createRenderer(canvas, seed) {
         ctx.fill();
       }
     }
+    // Approach light bars marching out from the south threshold, with green
+    // threshold lights where the pavement begins: on a dusk final the strip
+    // announces itself long before the numbers are readable.
+    for (let i = 1; i <= 5; i += 1) {
+      const z = RUNWAY.z + hl + i * 62;
+      const barHalf = 3 + i * 1.6;
+      for (const fx of [-1, -0.5, 0, 0.5, 1]) {
+        const p = project(cam, RUNWAY.x + fx * barHalf, RUNWAY.elevation + 1.1, z);
+        if (!p) continue;
+        ctx.fillStyle = '#fff6d8';
+        ctx.shadowColor = '#ffe9a8';
+        ctx.shadowBlur = 8;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, clamp(p.scale * 0.6, 1, 5), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+      }
+    }
+    for (let i = -3; i <= 3; i += 1) {
+      const p = project(cam, RUNWAY.x + i * 6.4, RUNWAY.elevation + 0.9, RUNWAY.z + hl - 3);
+      if (!p) continue;
+      ctx.fillStyle = '#5ee08a';
+      ctx.shadowColor = '#5ee08a';
+      ctx.shadowBlur = 7;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, clamp(p.scale * 0.55, 1, 4.5), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
     // PAPI glidepath lights beside the south threshold: white over red means on the
     // slope. They answer the aeroplane's actual height over the aiming point.
     const thresholdZ = RUNWAY.z + hl;
@@ -509,18 +690,23 @@ export function createRenderer(canvas, seed) {
     if (!base || base.z > 2800) return;
     const s = base.scale * item.scale;
     if (item.kind === 'tree') {
-      const h = 11 * s;
+      const h = 16 * s;
       if (h < 1.2) return;
+      // A soft shadow pool first, so the tree sits on the ground, not in it.
+      ctx.fillStyle = 'rgba(18,30,20,0.22)';
+      ctx.beginPath();
+      ctx.ellipse(base.x + s * 1.1, base.y + s * 0.3, s * 3.6, s * 1.1, 0, 0, Math.PI * 2);
+      ctx.fill();
       ctx.fillStyle = '#5a4030';
-      ctx.fillRect(base.x - s * 0.35, base.y - h * 0.22, s * 0.7, h * 0.22);
-      ctx.fillStyle = fogged('#2c6136', base.z);
+      ctx.fillRect(base.x - s * 0.4, base.y - h * 0.2, s * 0.8, h * 0.2);
       for (let tier = 0; tier < 3; tier += 1) {
-        const w = (3.4 - tier * 0.85) * s;
-        const y0 = base.y - h * (0.18 + tier * 0.26);
+        const w = (4.6 - tier * 1.15) * s;
+        const y0 = base.y - h * (0.16 + tier * 0.27);
+        ctx.fillStyle = fogged(tier === 2 ? '#35784a' : '#2c6136', base.z);
         ctx.beginPath();
         ctx.moveTo(base.x - w, y0);
         ctx.lineTo(base.x + w, y0);
-        ctx.lineTo(base.x, y0 - h * 0.34);
+        ctx.lineTo(base.x, y0 - h * 0.36);
         ctx.closePath();
         ctx.fill();
       }
@@ -546,8 +732,8 @@ export function createRenderer(canvas, seed) {
         ctx.stroke();
       }
     } else if (item.kind === 'house') {
-      const w = 9 * s;
-      const h = 5.5 * s;
+      const w = 13 * s;
+      const h = 7.5 * s;
       if (w < 1.5) return;
       ctx.fillStyle = fogged('#e8e0cc', base.z);
       ctx.fillRect(base.x - w / 2, base.y - h, w, h);
@@ -576,18 +762,30 @@ export function createRenderer(canvas, seed) {
         ctx.fill();
       }
     } else if (item.kind === 'lighthouse') {
-      const h = 26 * s;
+      const h = 34 * s;
       for (let i = 0; i < 4; i += 1) {
         ctx.fillStyle = i % 2 ? '#e4574d' : '#f2ede2';
-        ctx.fillRect(base.x - 2 * s, base.y - h * (i + 1) / 4, 4 * s, h / 4);
+        ctx.fillRect(base.x - 2.4 * s, base.y - h * (i + 1) / 4, 4.8 * s, h / 4);
       }
+      ctx.fillStyle = '#274b63';
+      ctx.fillRect(base.x - 2.8 * s, base.y - h - 2.6 * s, 5.6 * s, 2.6 * s);
+      const lampY = base.y - h - 1.2 * s;
       const beamA = time * 0.7;
-      ctx.fillStyle = 'rgba(255,240,170,0.30)';
+      const beamGrad = ctx.createRadialGradient(base.x, lampY, 1, base.x, lampY, 30 * s);
+      beamGrad.addColorStop(0, 'rgba(255,244,190,0.85)');
+      beamGrad.addColorStop(1, 'rgba(255,244,190,0)');
+      ctx.fillStyle = beamGrad;
+      ctx.fillRect(base.x - 30 * s, lampY - 30 * s, 60 * s, 60 * s);
+      ctx.fillStyle = 'rgba(255,240,170,0.34)';
       ctx.beginPath();
-      ctx.moveTo(base.x, base.y - h);
-      ctx.lineTo(base.x + Math.cos(beamA) * 60 * s, base.y - h + Math.sin(beamA) * 8 * s);
-      ctx.lineTo(base.x + Math.cos(beamA) * 60 * s, base.y - h + 5 * s + Math.sin(beamA) * 8 * s);
+      ctx.moveTo(base.x, lampY);
+      ctx.lineTo(base.x + Math.cos(beamA) * 85 * s, lampY + Math.sin(beamA) * 10 * s - 4 * s);
+      ctx.lineTo(base.x + Math.cos(beamA) * 85 * s, lampY + Math.sin(beamA) * 10 * s + 6 * s);
       ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fff6d8';
+      ctx.beginPath();
+      ctx.arc(base.x, lampY, Math.max(1.4, 1.5 * s), 0, Math.PI * 2);
       ctx.fill();
     } else if (item.kind === 'hangar') {
       const w = 20 * s;
@@ -630,8 +828,22 @@ export function createRenderer(canvas, seed) {
       }
     } else if (item.kind === 'boat') {
       const bob = Math.sin(time * 1.3 + item.x * 0.01) * 0.5 * s;
-      const w = 7 * s;
+      const w = 10 * s;
       if (w < 1.5) return;
+      // A fading V-wake and a soft hull shadow: the boat is moving through
+      // water, not pasted on it.
+      ctx.strokeStyle = 'rgba(253,246,227,0.4)';
+      ctx.lineWidth = Math.max(1, s * 0.4);
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(base.x + side * w * 0.3, base.y + bob + 1.8 * s);
+        ctx.quadraticCurveTo(base.x + side * w * 0.75, base.y + bob + 4.5 * s, base.x + side * w * 1.15, base.y + bob + 8.5 * s);
+        ctx.stroke();
+      }
+      ctx.fillStyle = 'rgba(16,40,50,0.25)';
+      ctx.beginPath();
+      ctx.ellipse(base.x, base.y + bob + 2 * s, w * 0.55, 1.6 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
       ctx.fillStyle = fogged('#f2ede2', base.z);
       ctx.beginPath();
       ctx.moveTo(base.x - w * 0.5, base.y + bob);
@@ -653,6 +865,117 @@ export function createRenderer(canvas, seed) {
       ctx.lineTo(base.x, base.y + bob - 0.6 * s);
       ctx.closePath();
       ctx.fill();
+      // A small jib ahead of the mast, catching the same breeze.
+      ctx.fillStyle = 'rgba(255,240,214,0.9)';
+      ctx.beginPath();
+      ctx.moveTo(base.x, base.y + bob - 6.4 * s);
+      ctx.lineTo(base.x - 2.6 * s, base.y + bob - 0.8 * s);
+      ctx.lineTo(base.x, base.y + bob - 0.8 * s);
+      ctx.closePath();
+      ctx.fill();
+    } else if (item.kind === 'buoy') {
+      const bob = Math.sin(time * 1.7 + item.x * 0.02) * 0.4 * s;
+      const w = 2.6 * s;
+      if (w < 1) return;
+      ctx.fillStyle = 'rgba(253,246,227,0.35)';
+      ctx.beginPath();
+      ctx.ellipse(base.x, base.y + bob + 1.1 * s, w * 1.7, 0.8 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = fogged('#e4574d', base.z);
+      ctx.beginPath();
+      ctx.moveTo(base.x - w * 0.6, base.y + bob + 1 * s);
+      ctx.lineTo(base.x + w * 0.6, base.y + bob + 1 * s);
+      ctx.lineTo(base.x, base.y + bob - 2.4 * s);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#f2ede2';
+      ctx.fillRect(base.x - w * 0.42, base.y + bob - 0.9 * s, w * 0.84, 0.7 * s);
+      if (Math.sin(time * 2.8 + item.x * 0.01) > 0.3) {
+        ctx.fillStyle = '#ffe9a8';
+        ctx.beginPath();
+        ctx.arc(base.x, base.y + bob - 2.9 * s, Math.max(1, 0.5 * s), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // A thermal, drawn as what it is: two translucent spiral ribbons winding up
+  // a faint column, gulls circling in the lift, and a shimmer ring where the
+  // air leaves the ground. The same columns the physics lifts on (world.js),
+  // so what you see is exactly what will hold you up.
+  function drawThermal(cam, thermal, time) {
+    const groundY = Math.max(heightCached(thermal.x, thermal.z), SEA_LEVEL);
+    const base = project(cam, thermal.x, groundY, thermal.z);
+    if (!base || base.z > 3400) return;
+    const topY = 430;
+    // Shimmer ring on the ground: where the column is born.
+    const ringPulse = 0.75 + Math.sin(time * 2.2 + thermal.phase) * 0.25;
+    ctx.strokeStyle = `rgba(143,245,226,${0.35 * ringPulse})`;
+    ctx.lineWidth = clamp(base.scale * 1.1, 1, 4);
+    ctx.beginPath();
+    for (let i = 0; i <= 20; i += 1) {
+      const a = (i / 20) * Math.PI * 2;
+      const p = project(cam, thermal.x + Math.cos(a) * thermal.radius * 0.62, groundY + 0.6, thermal.z + Math.sin(a) * thermal.radius * 0.62);
+      if (!p) continue;
+      if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+    }
+    ctx.stroke();
+    // Faint column walls: stacked ellipses fading with height.
+    for (let k = 1; k <= 5; k += 1) {
+      const y = groundY + (topY - groundY) * (k / 6);
+      const p = project(cam, thermal.x, y, thermal.z);
+      if (!p) continue;
+      const w = thermal.radius * (0.42 + k * 0.07) * p.scale;
+      ctx.strokeStyle = `rgba(143,245,226,${0.1 - k * 0.012})`;
+      ctx.lineWidth = clamp(p.scale * 0.8, 1, 3);
+      ctx.beginPath();
+      ctx.ellipse(p.x, p.y, w, w * 0.22, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    // The spirals themselves: two ribbons half a turn apart, winding upward.
+    for (let ribbon = 0; ribbon < 2; ribbon += 1) {
+      let prev = null;
+      const steps = 34;
+      for (let i = 0; i <= steps; i += 1) {
+        const u = i / steps;
+        const y = groundY + 6 + (topY - groundY) * u;
+        const ang = thermal.phase + ribbon * Math.PI + time * 1.5 + u * 11;
+        const rad = thermal.radius * (0.24 + u * 0.5);
+        const p = project(cam, thermal.x + Math.cos(ang) * rad, y, thermal.z + Math.sin(ang) * rad);
+        if (p && prev) {
+          ctx.strokeStyle = `rgba(190,255,244,${0.72 * (1 - u * 0.7)})`;
+          ctx.lineWidth = clamp(p.scale * 2.1, 1.2, 7);
+          ctx.beginPath();
+          ctx.moveTo(prev.x, prev.y);
+          ctx.lineTo(p.x, p.y);
+          ctx.stroke();
+          // Bright motes riding the spiral, so the column reads at a glance
+          // even shrunk to thumbnail size.
+          if (i % 3 === 0) {
+            ctx.fillStyle = `rgba(220,255,250,${0.38 * (1 - u * 0.6)})`;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, clamp(p.scale * 0.95, 0.8, 3.6), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        prev = p;
+      }
+    }
+    // Gulls working the lift: nature's own thermal markers.
+    ctx.strokeStyle = 'rgba(250,252,255,0.9)';
+    for (let i = 0; i < 3; i += 1) {
+      const ang = time * 0.55 + thermal.phase + i * 2.1;
+      const y = groundY + 110 + i * 42 + Math.sin(time * 1.3 + i * 2) * 5;
+      const p = project(cam, thermal.x + Math.cos(ang) * thermal.radius * 0.5, y, thermal.z + Math.sin(ang) * thermal.radius * 0.5);
+      if (!p) continue;
+      const w = clamp(p.scale * 4.6, 2, 16);
+      const flap = Math.sin(time * 7 + i * 1.7) * w * 0.3;
+      ctx.lineWidth = clamp(p.scale * 0.7, 1, 2.6);
+      ctx.beginPath();
+      ctx.moveTo(p.x - w, p.y + flap);
+      ctx.quadraticCurveTo(p.x - w * 0.3, p.y - w * 0.24, p.x, p.y);
+      ctx.quadraticCurveTo(p.x + w * 0.3, p.y - w * 0.24, p.x + w, p.y + flap);
+      ctx.stroke();
     }
   }
 
@@ -857,8 +1180,10 @@ export function createRenderer(canvas, seed) {
     ctx.translate(cx, cy);
     ctx.rotate(bank);
     const w = 360;
-    if (Math.abs(state.roll) > 0.55 && !state.grounded) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.4)';
+    if ((Math.abs(state.roll) > 0.55 || (state.thermalLift ?? 0) > 1) && !state.grounded) {
+      // Wingtip ribbons stream in a hard bank — and in rising air, where the
+      // column's own spiral wraps past the tips.
+      ctx.strokeStyle = (state.thermalLift ?? 0) > 1 ? 'rgba(190,255,244,0.5)' : 'rgba(255,255,255,0.4)';
       ctx.lineWidth = 3;
       for (const side of [-1, 1]) {
         ctx.beginPath();
@@ -1115,6 +1440,7 @@ export function createRenderer(canvas, seed) {
     }
     drawSky(state, cam, time);
     drawTerrain(state, cam, time);
+    drawSunGlitter(cam, time);
     drawRunway(cam, state, time);
     drawPlaneShadow(cam, state);
     const visible = scenery
@@ -1122,6 +1448,7 @@ export function createRenderer(canvas, seed) {
       .filter((entry) => entry.d < 2900)
       .sort((a, b) => b.d - a.d);
     for (const entry of visible) drawSceneryItem(cam, entry.item, state, time);
+    for (const thermal of state.thermals ?? []) drawThermal(cam, thermal, time);
     for (let i = state.rings.length - 1; i >= 0; i -= 1) {
       drawRing(cam, state.rings[i], i === state.nextRing, time);
     }

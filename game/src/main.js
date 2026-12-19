@@ -11,7 +11,7 @@ import { createRandom } from './random.js';
 import {
   createWorld, EVENT_BUTTER, EVENT_COMPLETE, EVENT_CRASH, EVENT_DROP, EVENT_LAND,
   EVENT_LOW_FUEL, EVENT_PARCEL_SCORE, EVENT_REFUELLED, EVENT_RING, EVENT_SCRAPE,
-  EVENT_STALL, EVENT_STALL_WARN, EVENT_TAKEOFF, EVENT_THREAD,
+  EVENT_STALL, EVENT_STALL_WARN, EVENT_TAKEOFF, EVENT_THERMAL, EVENT_THREAD,
 } from './world.js';
 import { ACTION_CAMERA, ACTION_CONFIRM, ACTION_MISSION, ACTION_PAUSE, ACTION_RESTART, createInput } from './input.js';
 import { CAMERA_CHASE, CAMERA_COCKPIT, createRenderer, SCREEN_COMPLETE, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
@@ -77,6 +77,7 @@ function playEventSounds(events) {
   if (events & EVENT_DROP) audio.drop();
   if (events & EVENT_PARCEL_SCORE) audio.delivered();
   if (events & EVENT_REFUELLED) audio.delivered();
+  if (events & EVENT_THERMAL) audio.thermal();
   if (events & EVENT_LOW_FUEL) audio.lowFuel();
   if (events & EVENT_COMPLETE) audio.complete();
 }
@@ -92,7 +93,12 @@ function runShot(name) {
       missionIndex: scene.missionIndex, missionBest: [0, 0, 0], objective, usingTouch: false,
     }, view, renderer.heightAt);
     painted += 1;
-    if (painted < 3) requestAnimationFrame(paint);
+    // Paint enough frames for the smoothed chase camera to settle onto the
+    // staged heading: three paints leave it halfway turned, and the ring
+    // the scene was composed around projects off-frame. State time is
+    // frozen during staging, so every warm-up frame is identical but for
+    // the camera easing into place.
+    if (painted < 90) requestAnimationFrame(paint);
     else window.__shotReady = true;
   }
   requestAnimationFrame(paint);

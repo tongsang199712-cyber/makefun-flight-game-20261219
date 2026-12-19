@@ -8,11 +8,18 @@ A small aeroplane over a golden bay: thread sky rings, drop parcels onto marked
 fields, tour the coast low, then bring her home to the runway. Built for the
 [make.fun best flight game bounty](https://make.fun/c/best-flight-game-20261219-1200).
 
-Golden hour over one island: a bay with sailboats, a lagoon islet, a mountain
-spine with snow on it, a village by the strip and a lighthouse on the point.
-The sun lays a glitter path on the water, foam edges the beaches, and a sea
-breeze veers and gusts through every sortie — parcels drift with it, and the
-last fifty feet of an approach are never quite the same twice.
+Golden hour over one island: a bay with sailboats and channel buoys, a lagoon
+islet, a mountain spine with snow on it, a village by the strip and a
+lighthouse on the point. The sun lays a glitter path on the water, foam edges
+the beaches, and a sea breeze veers and gusts through every sortie — parcels
+drift with it, and the last fifty feet of an approach are never quite the
+same twice.
+
+The island also breathes: spiral thermals rise off the sun-warmed ground
+beside the ring approaches, marked on the radar and circled by gulls. Ride
+one and the air itself lifts you — throttle back, climb for free, and save
+the fuel for the leg home. The variometer callout tells you when the column
+has you.
 
 ## Play
 
@@ -77,7 +84,7 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 - `game/src/config.js` — tuning numbers, wind, scoring, missions, palette
 - `game/src/random.js` — seeded random, value noise, ridged noise
 - `game/src/terrain.js` — the island heightfield, biomes, runway, scenery
-- `game/src/world.js` — flight physics, wind and gusts, rings, parcels, landings
+- `game/src/world.js` — flight physics, wind and gusts, thermals, rings, parcels, landings
 - `game/src/input.js` — keyboard, mouse, touch and gamepad controls
 - `game/src/audio.js` — synthesised engine, wind, stall horn and effect sounds
 - `game/src/render.js` — projected terrain, sun glitter, foam, sky, the aeroplane

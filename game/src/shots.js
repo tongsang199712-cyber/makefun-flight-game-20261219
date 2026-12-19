@@ -135,21 +135,38 @@ function flyObjective(world, targetSpeed, maxSeconds, stopWhen) {
   return 0;
 }
 
-// Cover scene: one ring already banked, the aeroplane lined up on the next with
-// the hoop large and gold ahead of the nose over the bay — the whole game in one
-// frame: aircraft, terrain, target ring and lit instruments.
+// Cover scene: one ring already banked, the aeroplane lined up on the next
+// with the hoop large and gold ahead of the nose — and riding the thermal
+// that stands off the approach axis, so the spiral column, the THERMAL
+// readout and the ring all share the frame with the lit instruments. The
+// final stretch is flown straight through the hoop at its own altitude and
+// the shutter falls close in, wings near level: a composed shot, not a
+// mid-turn scramble.
 function stageFlight(world) {
   world.reset(0);
   const state = world.state;
   flyObjective(world, 46, 120, (s) => s.nextRing >= 1);
   const ring = state.rings[state.nextRing];
   if (ring) {
-    // Close the last stretch aimed straight at the hoop at its own altitude, so
-    // it sits centred ahead of the nose — not sliding under the instrument
-    // panel the way a still-descending gate approach leaves it.
-    flyObjective(world, 44, 40, (s) => Math.hypot(ring.x - s.x, ring.z - s.z) < 300);
-    flyTo(world, { x: ring.x, z: ring.z }, ring.y, 42, 20,
-      (s) => Math.hypot(ring.x - s.x, ring.z - s.z) < 150 && Math.abs(s.y - ring.y) < 22);
+    // Stop on along-track distance to the ring's plane, not raw range: the
+    // gate-aligned approach (flyObjective) keeps lateral error small, so
+    // 125 m before the plane the hoop is large, centred and unmissable —
+    // and the thermal standing 210 m back along the axis is lifting the
+    // aeroplane in the same frame.
+    const fx = Math.sin(ring.heading);
+    const fz = -Math.cos(ring.heading);
+    const rx = Math.cos(ring.heading);
+    const rz = Math.sin(ring.heading);
+    flyObjective(world, 42, 60, (s) => {
+      const along = (s.x - ring.x) * fx + (s.z - ring.z) * fz;
+      const lateral = (s.x - ring.x) * rx + (s.z - ring.z) * rz;
+      // Stop while the thermal (195 m back along the axis) is still lifting
+      // the aeroplane, so its spiral and the THERMAL readout share the
+      // frame with the hoop; a touch of lateral offset keeps the ring
+      // clear of the fuselage instead of hiding behind the canopy.
+      const composed = along > -175 && Math.abs(s.roll) < 0.3 && Math.abs(s.y - ring.y) < 20 && Math.abs(lateral) > 10;
+      return composed || along > -148;
+    });
   }
   return { screen: SCREEN_PLAY, camera: CAMERA_CHASE, missionIndex: 0 };
 }
@@ -162,9 +179,16 @@ function stageRings(world) {
     if (events & (EVENT_RING | EVENT_THREAD)) ringEvents += 1;
     return ringEvents >= 2;
   });
-  // A breath after the second ring so its score popup and burst are in frame,
-  // with the next ring already ahead.
-  flyObjective(world, 44, 2.2, (s) => s.time - s.lastEventAt > 0.5);
+  // A breath after the second ring so its score popup is still up, flown
+  // on toward the next hoop until it stands in frame ahead — popup, streak
+  // and the next target in one picture. The stop keeps the popup inside
+  // its fade window while the hoop closes to readable size.
+  flyObjective(world, 44, 6, (s) => {
+    const next = s.rings[s.nextRing];
+    const dist = next ? Math.hypot(next.x - s.x, next.z - s.z) : 0;
+    const popupAge = s.time - s.lastEventAt;
+    return (popupAge > 1.1 && dist < 640) || popupAge > 1.9;
+  });
   return { screen: SCREEN_PLAY, camera: CAMERA_CHASE, missionIndex: 0 };
 }
 

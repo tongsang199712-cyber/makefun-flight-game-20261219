@@ -251,6 +251,8 @@ export function createHud(canvas) {
       }
     }
     blip(RUNWAY.x, RUNWAY.z, '#ffffff', 3.4, 'square');
+    // Thermals ride the scope as cyan rings: free altitude, marked.
+    for (const t of state.thermals ?? []) blip(t.x, t.z, PALETTE.thermal, 2.6);
     for (let i = 0; i < state.rings.length; i += 1) {
       const ring = state.rings[i];
       blip(ring.x, ring.z, ring.done ? '#2f7a4d' : i === state.nextRing ? PALETTE.ringNext : '#5aa7d6', i === state.nextRing ? 3.6 : 2.2);
@@ -294,6 +296,10 @@ export function createHud(canvas) {
     label(ctx, `WIND ${String(windDeg).padStart(3, '0')}°/${windKt}kt${gustNote}`, gx + 232, y + 90, 12, '#ffffff');
     const dist = Math.round(Math.hypot(objective.x - state.x, objective.z - state.z));
     label(ctx, `${objective.label} · ${dist} m`, gx + 232, y + 114, 12, PALETTE.ringNext);
+    // Variometer callout: while the column is lifting you, say so in numbers.
+    if ((state.thermalLift ?? 0) > 0.25 && !state.grounded) {
+      label(ctx, `THERMAL +${state.thermalLift.toFixed(1)} m/s`, gx + 232, y + 18, 12, PALETTE.thermal);
+    }
     // Radio altimeter: height over the ground directly below, the number that
     // matters in the flare. Turns amber low, red very low.
     const aglFt = Math.max(0, (state.y - Math.max(heightAt(state.x, state.z), 0)) * FT);
@@ -497,11 +503,13 @@ export function createHud(canvas) {
       const mb = missionBest ? missionBest[i] : 0;
       if (mb > 0) label(ctx, `BEST ${mb}`, x + cardW - 18, 256, 12, PALETTE.ringNext, 'right');
     });
-    panel(ctx, VIEW.width / 2 - 330, 292, 660, 110, 0.78);
+    panel(ctx, VIEW.width / 2 - 330, 292, 660, 130, 0.78);
     label(ctx, 'Shift / Ctrl — throttle      Arrows / WASD / mouse — steer', VIEW.width / 2, 320, 15, '#ffffff', 'center');
     label(ctx, 'Space — drop parcel      C — cockpit view      P — pause      R — restart', VIEW.width / 2, 344, 15, '#ffffff', 'center');
     label(ctx, 'Land gently on the runway to refuel and repair. Watch the stall!', VIEW.width / 2, 368, 14, PALETTE.warn, 'center');
     label(ctx, 'Mind the sea breeze: parcels drift, and final approach gusts.', VIEW.width / 2, 390, 13, PALETTE.instrument, 'center');
+    label(ctx, 'Ride the spiral thermals: rising air climbs for free — throttle back and save fuel.', VIEW.width / 2, 412, 12, PALETTE.thermal, 'center');
+    label(ctx, 'v3', VIEW.width - 22, 30, 13, 'rgba(255,255,255,0.55)', 'right');
     const pulse = 0.75 + Math.sin(state.time * 3) * 0.25;
     ctx.globalAlpha = pulse;
     label(ctx, 'PRESS ENTER OR TAP TO FLY', VIEW.width / 2, 640, 24, PALETTE.ringNext, 'center');

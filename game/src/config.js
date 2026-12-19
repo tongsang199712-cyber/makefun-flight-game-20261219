@@ -73,6 +73,19 @@ export const RING = {
   pillarHeight: 260, // the light pillar under the next ring, visible across the bay
 };
 
+// Thermals: columns of rising air over sun-warmed ground. Ride one and the
+// island itself lifts you — throttle back, save fuel, climb for free. The
+// spiral columns are drawn in the world and marked on the radar, so finding
+// lift is a navigation decision, not luck.
+export const THERMAL = {
+  count: 6, // columns per sortie, seeded along the course and the bay
+  radius: 135, // metres of usable lift around the core
+  strength: 5.6, // peak climb rate at the core, m/s
+  top: 430, // lift fades out by this altitude
+  announceAt: 1.1, // lift (m/s) that triggers the THERMAL callout
+  announceCooldown: 9, // seconds between callouts, so circling stays quiet
+};
+
 export const PARCEL = {
   gravity: 6.5, // parcels fall slower than physics: the chute is generous
   drag: 0.55,
@@ -160,6 +173,7 @@ export const PALETTE = {
   ringDone: '#5ee08a',
   ringWait: '#9fd8ff',
   target: '#ff8a5c',
+  thermal: '#8ff5e2', // rising-air spirals and their radar marks
   planeRed: '#d94f3d',
   planeCream: '#f2ede2',
 };

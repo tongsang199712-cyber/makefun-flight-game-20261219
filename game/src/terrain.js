@@ -117,11 +117,24 @@ export function scatterScenery(seed) {
       const x = gx * cell + (hash2(gx, gz, seed + 3) - 0.5) * cell * 0.8;
       const z = gz * cell + (hash2(gz, gx, seed + 5) - 0.5) * cell * 0.8;
       const biome = biomeAt(x, z, seed);
-      if (biome === 'forest' && hash2(gx * 3, gz * 7, seed + 9) > 0.25) {
-        items.push({ kind: 'tree', x, z, y: heightAt(x, z, seed), scale: 0.8 + hash2(gx, gz, seed + 11) * 0.7 });
-      } else if (biome === 'grassLow' && hash2(gx * 5, gz * 2, seed + 13) > 0.93) {
-        items.push({ kind: 'tree', x, z, y: heightAt(x, z, seed), scale: 0.7 });
-      } else if (biome === 'sand' && hash2(gx * 7, gz * 3, seed + 17) > 0.9) {
+      if (biome === 'forest' && hash2(gx * 3, gz * 7, seed + 9) > 0.2) {
+        items.push({ kind: 'tree', x, z, y: heightAt(x, z, seed), scale: 0.9 + hash2(gx, gz, seed + 11) * 0.8 });
+        // Pines grow in stands, not single file: most forest cells get a
+        // companion or two offset by a few metres, so groves read as woods
+        // from the air instead of a scatter of lone cones.
+        if (hash2(gx * 11, gz * 5, seed + 21) > 0.35) {
+          const ox = x + (hash2(gx, gz * 3, seed + 23) - 0.5) * 44;
+          const oz = z + (hash2(gx * 3, gz, seed + 25) - 0.5) * 44;
+          items.push({ kind: 'tree', x: ox, z: oz, y: heightAt(ox, oz, seed), scale: 0.7 + hash2(gx * 7, gz, seed + 27) * 0.6 });
+        }
+        if (hash2(gx * 13, gz * 7, seed + 29) > 0.62) {
+          const ox = x + (hash2(gx * 5, gz * 7, seed + 33) - 0.5) * 60;
+          const oz = z + (hash2(gx * 7, gz * 5, seed + 35) - 0.5) * 60;
+          items.push({ kind: 'tree', x: ox, z: oz, y: heightAt(ox, oz, seed), scale: 0.6 + hash2(gx, gz * 11, seed + 37) * 0.5 });
+        }
+      } else if (biome === 'grassLow' && hash2(gx * 5, gz * 2, seed + 13) > 0.9) {
+        items.push({ kind: 'tree', x, z, y: heightAt(x, z, seed), scale: 0.85 });
+      } else if (biome === 'sand' && hash2(gx * 7, gz * 3, seed + 17) > 0.88) {
         items.push({ kind: 'palm', x, z, y: heightAt(x, z, seed), scale: 0.8 + hash2(gx, gz, seed + 19) * 0.4 });
       }
     }
@@ -133,16 +146,21 @@ export function scatterScenery(seed) {
     items.push({ kind: 'house', x, z, y: heightAt(x, z, seed), scale: 1 });
   }
   items.push({ kind: 'tower', x: RUNWAY.x + 90, z: -120, y: heightAt(RUNWAY.x + 90, -120, seed), scale: 1 });
-  items.push({ kind: 'lighthouse', x: -2350, z: 2350, y: heightAt(-2350, 2350, seed), scale: 1 });
+  items.push({ kind: 'lighthouse', x: -2350, z: 2350, y: heightAt(-2350, 2350, seed), scale: 1.3 });
   items.push({ kind: 'hangar', x: RUNWAY.x + 110, z: 190, y: heightAt(RUNWAY.x + 110, 190, seed), scale: 1 });
   // The windmill sits where the ridge catches the sea breeze; its sails turn with
   // the same wind the simulation flies in, a free windsock for the observant.
   items.push({ kind: 'windmill', x: 420, z: -980, y: heightAt(420, -980, seed), scale: 1 });
   // Anchored sailboats in the bay and off the islet: white triangles that make the
   // water read as somewhere people actually go.
-  const boats = [[-1700, 1500], [-1300, 2100], [-2100, 1200], [1800, 1900], [2500, 2050]];
+  const boats = [[-1700, 1500], [-1300, 2100], [-2100, 1200], [1800, 1900], [2500, 2050], [-900, 1750], [-1950, 1950], [2150, 1600]];
   for (const [x, z] of boats) {
-    items.push({ kind: 'boat', x, z, y: SEA_LEVEL, scale: 0.9 + hash2(x, z, seed + 23) * 0.5 });
+    items.push({ kind: 'boat', x, z, y: SEA_LEVEL, scale: 1.05 + hash2(x, z, seed + 23) * 0.55 });
+  }
+  // Channel buoys marking the deep water into the bay, blinking at dusk.
+  const buoys = [[-1450, 1300], [-1150, 1650], [-1750, 950], [1950, 2150]];
+  for (const [x, z] of buoys) {
+    items.push({ kind: 'buoy', x, z, y: SEA_LEVEL, scale: 1 });
   }
   return items;
 }
