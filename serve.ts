@@ -1,6 +1,8 @@
 // A tiny static server for game/ (Node 22, standard library only): `node serve.ts`
 // serves the game on http://localhost:8080 so it can be played in a desktop browser.
 // Development convenience only; the entry itself is the static files under game/.
+// Pass --port N to listen elsewhere. Paths are confined to game/ and every response
+// is no-store, so edits show up on the next reload without cache archaeology.
 import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';

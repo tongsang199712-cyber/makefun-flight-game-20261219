@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Skyline Courier: a small aeroplane over a golden bay. Thread sky rings, drop parcels, tour the coast and bring her home to the runway.">
 <title>Skyline Courier — a small aeroplane over a golden bay</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #0d1420; }
@@ -13,14 +14,22 @@
     display: block;
     touch-action: none;
     background: #7fb2dd;
+    outline: none;
+    cursor: crosshair;
   }
+  #game:focus-visible { outline: 3px solid #ffd94d; outline-offset: -3px; }
   /* Read aloud, never shown: the status line screen readers announce. */
   #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  #fallback {
+    position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+    color: #f2ede2; font: 16px system-ui, sans-serif; text-align: center; padding: 24px;
+  }
 </style>
 </head>
 <body>
-<canvas id="game" width="1280" height="800" aria-label="Skyline Courier flight game: steer with arrow keys or mouse, Shift and Ctrl for throttle, thread the rings and land on the runway"></canvas>
+<canvas id="game" width="1280" height="800" tabindex="0" aria-label="Skyline Courier flight game: steer with arrow keys or mouse, Shift and Ctrl for throttle, thread the rings and land on the runway"></canvas>
 <p id="status" role="status" aria-live="polite"></p>
+<noscript><p id="fallback" style="display:flex">Skyline Courier needs JavaScript to fly. Enable it and reload — the aeroplane is waiting on the strip.</p></noscript>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

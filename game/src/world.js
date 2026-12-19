@@ -1,7 +1,8 @@
-// The simulation: one small aeroplane over the island. step() advances flight physics,
-// ring and parcel scoring, landings, fuel and damage, and returns event flags the
-// presentation layer turns into sound and popups.
-import { GRAVITY, LANDING, MISSIONS, PARCEL, PLANE, RING, SEA_LEVEL, WORLD } from './config.js';
+// The simulation: one small aeroplane over the island. step() advances flight physics
+// (thrust, drag, coordinated turns, the stall), a veering sea breeze with gusts, ring
+// and parcel scoring with streaks, graded landings, fuel and hull damage — and returns
+// event flags the presentation layer turns into sound, popups and camera shake.
+import { GRAVITY, LANDING, MISSIONS, PARCEL, PLANE, RING, SCORING, SEA_LEVEL, WIND, WORLD } from './config.js';
 import { RUNWAY, heightAt, onRunway, runwayAlignment } from './terrain.js';
 
 export const EVENT_RING = 1;
@@ -15,11 +16,23 @@ export const EVENT_COMPLETE = 128;
 export const EVENT_SCRAPE = 256;
 export const EVENT_STALL = 512;
 export const EVENT_REFUELLED = 1024;
+export const EVENT_STALL_WARN = 2048; // buffet zone: the horn sounds before the break
+export const EVENT_LOW_FUEL = 4096;
+export const EVENT_BUTTER = 8192; // a greaser landing, worth its own chime
 
 function wrapAngle(a) {
   return ((a + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
 }
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
 
+// A ring course is a walk north from the strip: each leg turns a little from the
+// last, so the course flows like a slalom instead of zig-zagging across the map.
+// When a leg would leave the island's airspace the course bends back toward the
+// middle rather than clamping to the edge — clamped courses pile rings on top of
+// each other with impossible headings. Low courses (the Coast Tour) hug the
+// terrain; the Ring Run floats higher.
 function ringCourse(random, count, low) {
   const rings = [];
   let heading = random.range(-0.6, 0.6);
@@ -27,11 +40,18 @@ function ringCourse(random, count, low) {
   let z = RUNWAY.z - 700;
   for (let i = 0; i < count; i += 1) {
     heading += random.range(-0.85, 0.85);
-    const leg = random.range(650, 1050);
-    x += Math.sin(heading) * leg;
-    z -= Math.cos(heading) * leg;
-    x = Math.max(-3200, Math.min(3200, x));
-    z = Math.max(-3200, Math.min(3200, z));
+    let leg = random.range(650, 1050);
+    let nx = x + Math.sin(heading) * leg;
+    let nz = z - Math.cos(heading) * leg;
+    if (Math.hypot(nx, nz) > 2950) {
+      // Bend homeward: aim the leg back across the island with a fresh turn.
+      heading = Math.atan2(-x, z) + random.range(-0.5, 0.5);
+      leg = random.range(700, 1000);
+      nx = x + Math.sin(heading) * leg;
+      nz = z - Math.cos(heading) * leg;
+    }
+    x = clamp(nx, -3200, 3200);
+    z = clamp(nz, -3200, 3200);
     const ground = Math.max(heightAt(x, z, random.seed), SEA_LEVEL);
     const alt = low ? ground + random.range(45, 85) : ground + random.range(70, 190);
     rings.push({ x, y: alt, z, heading, done: false, threaded: false });
@@ -39,6 +59,8 @@ function ringCourse(random, count, low) {
   return rings;
 }
 
+// Delivery fields sit on dry, reasonably flat ground, spread far enough apart that
+// each drop is its own little navigation problem.
 function parcelTargets(random, count) {
   const targets = [];
   for (let i = 0; i < count; i += 1) {
@@ -65,9 +87,14 @@ export function createWorld(random) {
     fuel: PLANE.fuelCapacity, hull: 100,
     score: 0, time: 0, airborneTime: 0,
     grounded: true, crashed: false, crashCause: '',
-    complete: false, stalled: false,
+    complete: false, stalled: false, stallWarning: false,
     rings: [], targets: [], parcels: [], birds: [],
     nextRing: 0, parcelsDropped: 0, landings: 0,
+    threadStreak: 0, // consecutive threaded rings, feeds the streak bonus
+    windX: 0, windZ: 0, windSpeed: 0, windHeading: WIND.baseHeading, gust: 0,
+    dropHeld: false,
+    lowFuelAnnounced: false,
+    completionBonusGiven: false,
     lastEventText: '', lastEventAt: -9,
     touchSink: 0, bounce: 0,
   };
@@ -85,6 +112,7 @@ export function createWorld(random) {
     state.nextRing = 0;
     state.parcels = [];
     state.parcelsDropped = 0;
+    state.threadStreak = 0;
   }
 
   function reset(missionIndex) {
@@ -107,8 +135,13 @@ export function createWorld(random) {
     state.crashCause = '';
     state.complete = false;
     state.stalled = false;
+    state.stallWarning = false;
     state.landings = 0;
+    state.threadStreak = 0;
+    state.lowFuelAnnounced = false;
+    state.completionBonusGiven = false;
     state.lastEventText = '';
+    state.lastEventAt = -9;
     state.birds = [];
     for (let i = 0; i < 3; i += 1) {
       state.birds.push({
@@ -128,6 +161,29 @@ export function createWorld(random) {
     };
   }
 
+  // The sea breeze: a steady base flow that veers slowly, plus a gust cycle. Over
+  // low land the gusts sharpen (mechanical turbulence off the hills), which is why
+  // the last fifty feet of an approach feel alive. Wind is a ground-track effect:
+  // it moves the aeroplane over the map without changing its airspeed.
+  function updateWind(dt) {
+    state.windHeading = WIND.baseHeading + Math.sin(state.time * WIND.veerRate) * 0.55;
+    const gustPhase = state.time * (Math.PI * 2 / WIND.gustPeriod);
+    state.gust = Math.sin(gustPhase) * 0.6 + Math.sin(gustPhase * 2.7 + 1.3) * 0.4;
+    const ground = Math.max(heightAt(state.x, state.z, state.seed), SEA_LEVEL);
+    const agl = state.y - ground;
+    const coastal = !state.grounded && agl < 60 && ground > SEA_LEVEL + 1 ? WIND.coastalBoost : 0;
+    state.windSpeed = Math.max(0.4, WIND.baseSpeed + state.gust * WIND.gustAmplitude * (1 + coastal));
+    // Heading is where the wind blows FROM; the air mass moves the other way.
+    state.windX = -Math.sin(state.windHeading) * state.windSpeed;
+    state.windZ = Math.cos(state.windHeading) * state.windSpeed;
+    void dt;
+  }
+
+  function announce(text) {
+    state.lastEventText = text;
+    state.lastEventAt = state.time;
+  }
+
   function crash(cause) {
     state.crashed = true;
     state.crashCause = cause;
@@ -135,6 +191,9 @@ export function createWorld(random) {
     return EVENT_CRASH;
   }
 
+  // Ring scoring is a plane-crossing test: the step before and after straddle the
+  // ring's plane, so a fast pass can never tunnel through undetected. Threading the
+  // middle builds a streak; a plain pass or a miss resets it.
   function checkRings(prev, events) {
     const ring = state.rings[state.nextRing];
     if (!ring || state.grounded) return events;
@@ -154,24 +213,33 @@ export function createWorld(random) {
         ring.done = true;
         const threaded = dist <= RING.threadRadius;
         ring.threaded = threaded;
-        const gained = threaded ? RING.threadScore : RING.score;
+        let gained = threaded ? RING.threadScore : RING.score;
+        if (threaded) {
+          state.threadStreak += 1;
+          gained += RING.streakBonus * Math.min(state.threadStreak - 1, RING.streakCap);
+        } else {
+          state.threadStreak = 0;
+        }
         state.score += gained;
         state.nextRing += 1;
-        state.lastEventText = threaded ? `THREADED +${gained}` : `RING +${gained}`;
-        state.lastEventAt = state.time;
+        announce(threaded
+          ? (state.threadStreak > 1 ? `THREADED x${state.threadStreak} +${gained}` : `THREADED +${gained}`)
+          : `RING +${gained}`);
         events |= threaded ? EVENT_THREAD : EVENT_RING;
         if (state.nextRing >= state.rings.length && MISSIONS[state.missionIndex].kind !== 'tour') {
           state.complete = true;
           events |= EVENT_COMPLETE;
         }
       } else if (dist <= RING.radius * 1.9) {
-        state.lastEventText = 'SO CLOSE — LOOP BACK';
-        state.lastEventAt = state.time;
+        state.threadStreak = 0;
+        announce('SO CLOSE — LOOP BACK');
       }
     }
     return events;
   }
 
+  // Parcels leave with the aeroplane's velocity, shed speed under the chute, and
+  // drift downwind — lead the target upwind, like the real thing.
   function stepParcels(dt, events) {
     for (const parcel of state.parcels) {
       if (parcel.landed) continue;
@@ -179,10 +247,11 @@ export function createWorld(random) {
       const dragK = parcel.vy < -7 ? PARCEL.chuteDrag : PARCEL.drag;
       parcel.vx -= parcel.vx * dragK * dt * 0.35;
       parcel.vz -= parcel.vz * dragK * dt * 0.35;
-      parcel.vy = Math.max(parcel.vy, -8.5);
-      parcel.x += parcel.vx * dt;
+      parcel.vy = Math.max(parcel.vy, -PARCEL.terminalSink);
+      const chute = parcel.vy < -7 ? 0.85 : 0.3; // under canopy the wind owns it
+      parcel.x += (parcel.vx + state.windX * chute) * dt;
       parcel.y += parcel.vy * dt;
-      parcel.z += parcel.vz * dt;
+      parcel.z += (parcel.vz + state.windZ * chute) * dt;
       const ground = Math.max(heightAt(parcel.x, parcel.z, state.seed), SEA_LEVEL);
       if (parcel.y <= ground + 0.6) {
         parcel.y = ground + 0.6;
@@ -195,20 +264,19 @@ export function createWorld(random) {
           if (d < bestDist) { bestDist = d; bestTarget = target; }
         }
         if (bestTarget && bestDist <= PARCEL.ok) {
-          const gained = bestDist <= PARCEL.bullseye ? 300 : bestDist <= PARCEL.good ? 180 : 90;
+          const gained = bestDist <= PARCEL.bullseye ? SCORING.parcelBullseye
+            : bestDist <= PARCEL.good ? SCORING.parcelGood : SCORING.parcelOk;
           bestTarget.done = true;
           bestTarget.best = gained;
           state.score += gained;
-          state.lastEventText = gained === 300 ? `BULLSEYE +${gained}` : `DELIVERED +${gained}`;
-          state.lastEventAt = state.time;
+          announce(gained === SCORING.parcelBullseye ? `BULLSEYE +${gained}` : `DELIVERED +${gained}`);
           events |= EVENT_PARCEL_SCORE;
           if (state.targets.every((t) => t.done)) {
             state.complete = true;
             events |= EVENT_COMPLETE;
           }
         } else {
-          state.lastEventText = 'PARCEL MISSED THE FIELD';
-          state.lastEventAt = state.time;
+          announce('PARCEL MISSED THE FIELD');
         }
       }
     }
@@ -218,8 +286,9 @@ export function createWorld(random) {
   function stepGround(dt, input, events) {
     const thrust = state.fuel > 0 ? state.throttle * PLANE.thrustAccel : 0;
     state.speed += (thrust - PLANE.dragQuad * state.speed * state.speed - 0.6) * dt;
-    if (state.throttle < 0.05) state.speed -= 4.5 * dt;
+    if (state.throttle < 0.05) state.speed -= 4.5 * dt; // brakes and rolling drag
     state.speed = Math.max(0, state.speed);
+    // Nosewheel steering bites as speed builds; a parked aeroplane cannot pirouette.
     state.heading += input.roll * Math.min(1, state.speed / 18) * 0.5 * dt;
     state.x += Math.sin(state.heading) * state.speed * dt;
     state.z -= Math.cos(state.heading) * state.speed * dt;
@@ -238,17 +307,17 @@ export function createWorld(random) {
       state.pitch = 0.16;
       state.y += 0.4;
       events |= EVENT_TAKEOFF;
-      state.lastEventText = 'AIRBORNE';
-      state.lastEventAt = state.time;
+      announce('AIRBORNE');
     }
+    // Parked on the strip: the ground crew tops the tanks and patches the panels.
     if (onRunway(state.x, state.z) && state.speed < 2) {
       const before = state.fuel;
       state.fuel = Math.min(PLANE.fuelCapacity, state.fuel + LANDING.refuelRate * dt);
       state.hull = Math.min(100, state.hull + LANDING.repairRate * dt);
       if (before < PLANE.fuelCapacity - 1 && state.fuel >= PLANE.fuelCapacity - 1) {
         events |= EVENT_REFUELLED;
-        state.lastEventText = 'REFUELLED + REPAIRED';
-        state.lastEventAt = state.time;
+        state.lowFuelAnnounced = false;
+        announce('REFUELLED + REPAIRED');
       }
       if (MISSIONS[state.missionIndex].kind === 'tour' && state.nextRing >= state.rings.length && state.airborneTime > 20) {
         state.complete = true;
@@ -258,35 +327,86 @@ export function createWorld(random) {
     return events;
   }
 
+  // Touchdown grading: the strip judges sink, speed, bank and alignment together,
+  // and the verdict is written to read as what actually happened.
+  function settleOnStrip(sink, ground) {
+    state.grounded = true;
+    state.y = ground + PLANE.gearHeight;
+    state.pitch = 0;
+    state.roll = 0;
+    state.landings += 1;
+    const onPaved = onRunway(state.x, state.z);
+    let gained;
+    let text;
+    let events = EVENT_LAND;
+    if (!onPaved) {
+      gained = SCORING.landingGrass;
+      state.hull -= 8;
+      text = `GRASS STRIP +${gained}`;
+    } else if (sink <= LANDING.butterSink) {
+      gained = SCORING.landingButter;
+      text = `BUTTER! +${gained}`;
+      events |= EVENT_BUTTER;
+    } else if (sink <= LANDING.gentleSink) {
+      gained = SCORING.landingSmooth;
+      text = `GREASED IT +${gained}`;
+    } else {
+      gained = SCORING.landingFirm;
+      state.hull -= 12;
+      text = `FIRM LANDING +${gained}`;
+    }
+    state.score += gained;
+    announce(text);
+    if (MISSIONS[state.missionIndex].kind === 'tour' && state.nextRing >= state.rings.length) {
+      state.complete = true;
+      events |= EVENT_COMPLETE;
+    }
+    return events;
+  }
+
   function stepAir(dt, input, events) {
     const prev = { x: state.x, y: state.y, z: state.z };
     state.airborneTime += dt;
-    const targetRoll = input.roll * PLANE.maxRoll;
-    state.roll += Math.max(-PLANE.rollRate * dt, Math.min(PLANE.rollRate * dt, targetRoll - state.roll));
-    state.pitch += input.pitch * PLANE.pitchRate * dt * (0.55 + Math.min(1, state.speed / 40) * 0.6);
-    state.pitch = Math.max(-PLANE.maxPitch, Math.min(PLANE.maxPitch, state.pitch));
+    // Gusts nudge the wings; the pilot's stick stays the loudest voice.
+    const gustRoll = state.gust * 0.05 * (state.y - Math.max(heightAt(state.x, state.z, state.seed), SEA_LEVEL) < 60 ? 1.6 : 1);
+    const targetRoll = input.roll * PLANE.maxRoll + gustRoll;
+    state.roll += clamp(targetRoll - state.roll, -PLANE.rollRate * dt, PLANE.rollRate * dt);
+    // Pitch authority grows with airspeed: at the stall the elevator goes mushy,
+    // which is the aeroplane telling you to lower the nose first.
+    const authority = 0.55 + Math.min(1, state.speed / 40) * 0.6;
+    state.pitch += input.pitch * PLANE.pitchRate * dt * authority;
+    state.pitch = clamp(state.pitch, -PLANE.maxPitch, PLANE.maxPitch);
+    // Coordinated turn: bank makes the turn, speed sets its radius.
     const turnRate = Math.sin(state.roll) * GRAVITY / Math.max(14, state.speed) * 1.9;
     state.heading = wrapAngle(state.heading + turnRate * dt);
     const thrust = state.fuel > 0 ? state.throttle * PLANE.thrustAccel : 0;
-    // A windmilling propeller at idle throttle drags like a brake, which is how a
-    // pilot sheds speed on final without diving.
-    const dragK = PLANE.dragQuad + (state.throttle < 0.2 ? 0.0012 : 0);
+    const dragK = PLANE.dragQuad + (state.throttle < 0.2 ? PLANE.idleDragBonus : 0);
     const accel = thrust - dragK * state.speed * state.speed - GRAVITY * Math.sin(state.pitch);
-    state.speed = Math.max(PLANE.minSpeed, Math.min(PLANE.maxSpeed, state.speed + accel * dt));
+    state.speed = clamp(state.speed + accel * dt, PLANE.minSpeed, PLANE.maxSpeed);
+    state.stallWarning = state.speed < PLANE.stallWarnSpeed;
     state.stalled = state.speed < PLANE.stallSpeed;
     if (state.stalled) {
-      state.pitch -= 0.9 * dt;
+      state.pitch -= 0.9 * dt; // the nose drops on its own; recovery is nose-down, power on
       events |= EVENT_STALL;
+    } else if (state.stallWarning) {
+      events |= EVENT_STALL_WARN;
     }
     const fwd = forwardVector();
     const liftSink = state.stalled ? -7.5 : -Math.max(0, (PLANE.stallSpeed + 6 - state.speed)) * 0.22;
     state.vy = fwd.y * state.speed + liftSink;
-    state.x += fwd.x * state.speed * dt;
-    state.z += fwd.z * state.speed * dt;
+    state.x += (fwd.x * state.speed + state.windX) * dt;
+    state.z += (fwd.z * state.speed + state.windZ) * dt;
     state.y += state.vy * dt;
     if (state.y > WORLD.ceiling) {
       state.y = WORLD.ceiling;
       state.pitch = Math.min(state.pitch, 0);
+    }
+    // Soft boundary: far out to sea the breeze itself turns you homeward, so a
+    // distracted pilot drifts back to the island instead of into the void.
+    const range = Math.hypot(state.x, state.z);
+    if (range > WORLD.softBoundary) {
+      const home = Math.atan2(-state.x, state.z);
+      state.heading = wrapAngle(state.heading + wrapAngle(home - state.heading) * 0.25 * dt);
     }
     const ground = Math.max(heightAt(state.x, state.z, state.seed), SEA_LEVEL);
     const clearance = state.y - PLANE.gearHeight - ground;
@@ -297,24 +417,7 @@ export function createWorld(random) {
       const bankOk = Math.abs(state.roll) * 180 / Math.PI <= LANDING.maxBankDeg + 6;
       const onStrip = Math.abs(state.x - RUNWAY.x) <= RUNWAY.width * 1.6 && Math.abs(state.z - RUNWAY.z) <= RUNWAY.length / 2 + 30;
       if (onStrip && aligned && bankOk && sink <= LANDING.hardSink && state.speed <= LANDING.maxTouchSpeed + 8) {
-        state.grounded = true;
-        state.y = ground + PLANE.gearHeight;
-        state.pitch = 0;
-        state.roll = 0;
-        state.landings += 1;
-        const smooth = sink <= LANDING.gentleSink;
-        const onPaved = onRunway(state.x, state.z);
-        const gained = onPaved ? (smooth ? 150 : 60) : 40;
-        state.score += gained;
-        if (!smooth) state.hull -= 12;
-        if (!onPaved) state.hull -= 8;
-        state.lastEventText = !onPaved ? `GRASS STRIP +${gained}` : smooth ? `GREASED IT +${gained}` : `FIRM LANDING +${gained}`;
-        state.lastEventAt = state.time;
-        events |= EVENT_LAND;
-        if (MISSIONS[state.missionIndex].kind === 'tour' && state.nextRing >= state.rings.length) {
-          state.complete = true;
-          events |= EVENT_COMPLETE;
-        }
+        events |= settleOnStrip(sink, ground);
       } else if (sink <= LANDING.gentleSink && state.speed <= 32 && ground > SEA_LEVEL + 1) {
         // A gentle arrival on grass settles into a rough ground roll instead of
         // bouncing: survivable, costly, and it reads as what happened.
@@ -324,18 +427,18 @@ export function createWorld(random) {
         state.roll = 0;
         state.landings += 1;
         state.hull -= 10;
-        state.score += 25;
-        state.lastEventText = 'ROUGH FIELD LANDING +25';
-        state.lastEventAt = state.time;
+        state.score += SCORING.landingRoughField;
+        announce(`ROUGH FIELD LANDING +${SCORING.landingRoughField}`);
         events |= EVENT_LAND;
         if (state.hull <= 0) return crash('The airframe gave up');
       } else if (sink <= LANDING.hardSink && state.speed <= 34 && ground > SEA_LEVEL + 1) {
+        // Too firm to settle, too gentle to wreck: a bounce that costs hull and
+        // gives the pilot one more chance to fly it properly.
         state.y = ground + PLANE.gearHeight + 1.2;
         state.vy = 2.2;
         state.pitch = Math.max(state.pitch, 0.05);
         state.hull -= 16;
-        state.lastEventText = 'ROUGH TOUCH — HULL DAMAGED';
-        state.lastEventAt = state.time;
+        announce('ROUGH TOUCH — HULL DAMAGED');
         events |= EVENT_SCRAPE;
         if (state.hull <= 0) return crash('The airframe gave up');
       } else {
@@ -354,8 +457,7 @@ export function createWorld(random) {
         state.hull -= 18;
         bird.y += 30;
         bird.x += 60;
-        state.lastEventText = 'BIRD STRIKE!';
-        state.lastEventAt = state.time;
+        announce('BIRD STRIKE!');
         events |= EVENT_SCRAPE;
         if (state.hull <= 0) return crash('Bird strike took the engine out');
       }
@@ -368,14 +470,23 @@ export function createWorld(random) {
     if (state.crashed) return 0;
     let events = 0;
     state.time += dt;
-    state.throttle = Math.max(0, Math.min(1, state.throttle + input.throttleDelta * dt));
+    updateWind(dt);
+    state.throttle = clamp(state.throttle + input.throttleDelta * dt, 0, 1);
     if (input.throttleSet !== null && input.throttleSet !== undefined) {
-      state.throttle = Math.max(0, Math.min(1, input.throttleSet));
+      state.throttle = clamp(input.throttleSet, 0, 1);
     }
     if (state.fuel > 0) {
       state.fuel = Math.max(0, state.fuel - (PLANE.fuelBurnIdle + state.throttle * (PLANE.fuelBurnFull - PLANE.fuelBurnIdle)) * dt);
     }
-    if (input.drop && !state.grounded && MISSIONS[state.missionIndex].kind === 'parcels' && state.parcelsDropped < 6) {
+    if (state.fuel < PLANE.lowFuelAt && !state.lowFuelAnnounced && !state.grounded) {
+      state.lowFuelAnnounced = true;
+      events |= EVENT_LOW_FUEL;
+    }
+    // The release is edge-triggered: one press, one parcel. A held Space bar must
+    // not dump the whole rack in six frames.
+    const dropPressed = input.drop && !state.dropHeld;
+    state.dropHeld = Boolean(input.drop);
+    if (dropPressed && !state.grounded && MISSIONS[state.missionIndex].kind === 'parcels' && state.parcelsDropped < PARCEL.maxDrops) {
       const fwd = forwardVector();
       state.parcels.push({
         x: state.x, y: state.y - 1.5, z: state.z,
@@ -389,14 +500,17 @@ export function createWorld(random) {
     if (state.complete && !state.completionBonusGiven) {
       state.completionBonusGiven = true;
       const par = MISSIONS[state.missionIndex].parSeconds;
-      const bonus = Math.max(0, Math.round((par - state.time) * 2));
-      state.score += 250 + bonus;
-      state.lastEventText = `MISSION COMPLETE +${250 + bonus}`;
-      state.lastEventAt = state.time;
+      const timeBonus = Math.max(0, Math.round((par - state.time) * SCORING.parBonusPerSecond));
+      const fuelBonus = Math.round(state.fuel * SCORING.fuelBonusPerUnit);
+      const total = SCORING.missionComplete + timeBonus + fuelBonus;
+      state.score += total;
+      announce(`MISSION COMPLETE +${total}`);
     }
     return events;
   }
 
+  // The one thing the pilot is flying toward right now, for the HUD arrow, the
+  // radar and the autopilot alike.
   function nextObjective() {
     const mission = MISSIONS[state.missionIndex];
     if (mission.kind === 'parcels') {
