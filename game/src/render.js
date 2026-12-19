@@ -1,0 +1,756 @@
+// The view from behind the aeroplane: a projected heightfield island, golden-hour sky,
+// scenery, rings and the runway, all drawn on one 2D canvas with a small 3D projector.
+import { PALETTE, RING, SEA_LEVEL, VIEW, WORLD } from './config.js';
+import { RUNWAY, biomeAt, cloudField, heightAt, scatterScenery } from './terrain.js';
+import { fractalNoise, hash2 } from './random.js';
+
+export const SCREEN_TITLE = 'title';
+export const SCREEN_PLAY = 'play';
+export const SCREEN_PAUSED = 'paused';
+export const SCREEN_OVER = 'over';
+export const SCREEN_COMPLETE = 'complete';
+export const CAMERA_CHASE = 'chase';
+export const CAMERA_COCKPIT = 'cockpit';
+
+const FOCAL = 640;
+const ROWS = 64;
+const COLS = 52;
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+function mixColor(a, b, t) {
+  const pa = [parseInt(a.slice(1, 3), 16), parseInt(a.slice(3, 5), 16), parseInt(a.slice(5, 7), 16)];
+  const pb = [parseInt(b.slice(1, 3), 16), parseInt(b.slice(3, 5), 16), parseInt(b.slice(5, 7), 16)];
+  const r = Math.round(pa[0] + (pb[0] - pa[0]) * t);
+  const g = Math.round(pa[1] + (pb[1] - pa[1]) * t);
+  const bl = Math.round(pa[2] + (pb[2] - pa[2]) * t);
+  return `rgb(${r},${g},${bl})`;
+}
+function shade(color, f) {
+  const r = clamp(Math.round(parseInt(color.slice(1, 3), 16) * f), 0, 255);
+  const g = clamp(Math.round(parseInt(color.slice(3, 5), 16) * f), 0, 255);
+  const b = clamp(Math.round(parseInt(color.slice(5, 7), 16) * f), 0, 255);
+  return `rgb(${r},${g},${b})`;
+}
+function toHex(color) {
+  if (color.startsWith('#')) return color;
+  const m = color.match(/rgb\((\d+),(\d+),(\d+)\)/);
+  if (!m) return '#888888';
+  const part = (v) => Number(v).toString(16).padStart(2, '0');
+  return `#${part(m[1])}${part(m[2])}${part(m[3])}`;
+}
+function fogged(color, dist) {
+  const t = clamp((dist - WORLD.fogNear) / (WORLD.fogFar - WORLD.fogNear), 0, 1);
+  return t <= 0 ? color : mixColor(toHex(color), PALETTE.horizon, t * 0.85);
+}
+
+export function createRenderer(canvas, seed) {
+  const ctx = canvas.getContext('2d');
+  const scenery = scatterScenery(seed);
+  const clouds = cloudField(seed);
+  const heightCache = new Map();
+  const particles = [];
+  let camHeading = 0;
+  let camPitch = 0;
+  let lastTime = 0;
+
+  function heightCached(x, z) {
+    const cell = 20;
+    const gx = Math.floor(x / cell);
+    const gz = Math.floor(z / cell);
+    const fx = x / cell - gx;
+    const fz = z / cell - gz;
+    function corner(cx, cz) {
+      const key = cx * 100000 + cz;
+      let v = heightCache.get(key);
+      if (v === undefined) {
+        v = heightAt(cx * cell, cz * cell, seed);
+        if (heightCache.size > 40000) heightCache.clear();
+        heightCache.set(key, v);
+      }
+      return v;
+    }
+    const a = corner(gx, gz);
+    const b = corner(gx + 1, gz);
+    const c = corner(gx, gz + 1);
+    const d = corner(gx + 1, gz + 1);
+    return a + (b - a) * fx + (c - a) * fz + (a - b - c + d) * fx * fz;
+  }
+
+  function makeCamera(state, cameraMode, dt) {
+    const k = dt > 0 ? 1 - Math.exp(-dt * 5.5) : 1;
+    let dh = state.heading - camHeading;
+    dh = ((dh + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+    camHeading += dh * k;
+    camPitch += (state.pitch * 0.72 - camPitch) * k;
+    const fwd = {
+      x: Math.sin(camHeading) * Math.cos(camPitch),
+      y: Math.sin(camPitch),
+      z: -Math.cos(camHeading) * Math.cos(camPitch),
+    };
+    const right = { x: Math.cos(camHeading), y: 0, z: Math.sin(camHeading) };
+    const up = {
+      x: -Math.sin(camHeading) * Math.sin(camPitch),
+      y: Math.cos(camPitch),
+      z: Math.cos(camHeading) * Math.sin(camPitch),
+    };
+    let pos;
+    if (cameraMode === CAMERA_COCKPIT) {
+      pos = { x: state.x + fwd.x * 2.2, y: state.y + 1.1, z: state.z + fwd.z * 2.2 };
+    } else {
+      pos = {
+        x: state.x - fwd.x * 27 + up.x * 6.5,
+        y: state.y - fwd.y * 27 + up.y * 6.5,
+        z: state.z - fwd.z * 27 + up.z * 6.5,
+      };
+      const ground = heightCached(pos.x, pos.z) + 2.2;
+      if (pos.y < ground) pos.y = ground;
+    }
+    return { pos, fwd, right, up };
+  }
+
+  function project(cam, x, y, z) {
+    const dx = x - cam.pos.x;
+    const dy = y - cam.pos.y;
+    const dz = z - cam.pos.z;
+    const zc = dx * cam.fwd.x + dy * cam.fwd.y + dz * cam.fwd.z;
+    if (zc < 1.5) return null;
+    const xc = dx * cam.right.x + dy * cam.right.y + dz * cam.right.z;
+    const yc = dx * cam.up.x + dy * cam.up.y + dz * cam.up.z;
+    return {
+      x: VIEW.width / 2 + (xc / zc) * FOCAL,
+      y: VIEW.height / 2 - (yc / zc) * FOCAL,
+      z: zc,
+      scale: FOCAL / zc,
+    };
+  }
+
+  function drawSky(state, cam) {
+    const grad = ctx.createLinearGradient(0, 0, 0, VIEW.height);
+    grad.addColorStop(0, PALETTE.skyTop);
+    grad.addColorStop(0.42, PALETTE.skyMid);
+    grad.addColorStop(0.62, PALETTE.skyLow);
+    grad.addColorStop(0.72, PALETTE.horizon);
+    grad.addColorStop(1, PALETTE.horizon);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    const sunDir = { x: -0.55, y: 0.34, z: -0.76 };
+    const sun = project(cam, cam.pos.x + sunDir.x * 4000, cam.pos.y + sunDir.y * 4000, cam.pos.z + sunDir.z * 4000);
+    if (sun) {
+      const glow = ctx.createRadialGradient(sun.x, sun.y, 4, sun.x, sun.y, 260);
+      glow.addColorStop(0, 'rgba(255,244,200,0.95)');
+      glow.addColorStop(0.18, 'rgba(255,226,160,0.55)');
+      glow.addColorStop(1, 'rgba(255,226,160,0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(sun.x - 270, sun.y - 270, 540, 540);
+      ctx.fillStyle = PALETTE.sun;
+      ctx.beginPath();
+      ctx.arc(sun.x, sun.y, 26, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Two parallax ridge silhouettes so the horizon reads as land, not a line.
+    for (let layer = 0; layer < 2; layer += 1) {
+      const baseY = VIEW.height * (0.575 + layer * 0.028) - camPitch * 300;
+      const amp = 46 - layer * 16;
+      ctx.fillStyle = layer === 0 ? 'rgba(90,110,140,0.55)' : 'rgba(70,95,80,0.7)';
+      ctx.beginPath();
+      ctx.moveTo(0, VIEW.height);
+      for (let sx = 0; sx <= VIEW.width; sx += 16) {
+        const a = camHeading + (sx / VIEW.width - 0.5) * 1.7;
+        const ridge = fractalNoise(Math.cos(a) * 2.4 + layer * 9, Math.sin(a) * 2.4 - layer * 5, seed + 77, 3);
+        const h = ridge * amp + Math.sin(a * 3 + layer) * 6;
+        ctx.lineTo(sx, baseY - h);
+      }
+      ctx.lineTo(VIEW.width, VIEW.height);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function biomeColor(biome, h, slope, x, z, time) {
+    switch (biome) {
+      case 'deep': return PALETTE.waterDeep;
+      case 'shallow': return PALETTE.waterShallow;
+      case 'sand': return PALETTE.sand;
+      case 'forest': return shade(PALETTE.forest, 0.9 + hash2(Math.floor(x / 60), Math.floor(z / 60), seed) * 0.25);
+      case 'rock': return shade(PALETTE.rock, 0.85 + slope * 0.3);
+      case 'snow': return PALETTE.snow;
+      case 'grassHigh': return shade(PALETTE.grassHigh, 0.92 + hash2(Math.floor(x / 90), Math.floor(z / 90), seed + 2) * 0.16);
+      default: {
+        const mow = (Math.floor(x / 64) + Math.floor(z / 64)) % 2 === 0 ? 1.018 : 0.982;
+        return shade(PALETTE.grassLow, mow * (0.96 + hash2(Math.floor(x / 70), Math.floor(z / 70), seed + 4) * 0.09));
+      }
+    }
+  }
+
+  function drawTerrain(state, cam, time) {
+    const grid = [];
+    for (let r = 0; r <= ROWS; r += 1) {
+      const dist = 24 * Math.pow(1.085, r);
+      const halfW = dist * 1.45;
+      const row = [];
+      for (let c = 0; c <= COLS; c += 1) {
+        const off = (c / COLS - 0.5) * 2 * halfW;
+        const wx = cam.pos.x + cam.fwd.x * dist + cam.right.x * off;
+        const wz = cam.pos.z + cam.fwd.z * dist + cam.right.z * off;
+        const h = heightCached(wx, wz);
+        const wy = Math.max(h, SEA_LEVEL);
+        const p = project(cam, wx, wy, wz);
+        row.push({ p, wx, wz, h, dist });
+      }
+      grid.push(row);
+    }
+    for (let r = ROWS - 1; r >= 0; r -= 1) {
+      for (let c = 0; c < COLS; c += 1) {
+        const a = grid[r][c];
+        const b = grid[r][c + 1];
+        const d = grid[r + 1][c + 1];
+        const e = grid[r + 1][c];
+        if (!a.p || !b.p || !d.p || !e.p) continue;
+        const cx = (a.wx + d.wx) / 2;
+        const cz = (a.wz + d.wz) / 2;
+        const ch = (a.h + d.h) / 2;
+        const slope = Math.abs(d.h - a.h) / Math.max(1, d.dist - a.dist);
+        let color;
+        if (ch < SEA_LEVEL) {
+          const sparkle = hash2(Math.floor(cx / 18), Math.floor(cz / 18) + Math.floor(time * 1.6), seed + 8);
+          const depthBlend = clamp(-ch / 22, 0, 1);
+          const base = mixColor(PALETTE.waterShallow, PALETTE.waterDeep, depthBlend);
+          color = sparkle > 0.985 ? mixColor(base, '#cfeaf5', 0.4) : base;
+        } else {
+          color = biomeColor(biomeAt(cx, cz, seed), ch, slope, cx, cz, time);
+        }
+        const sunShade = clamp(1.06 - slope * 0.55, 0.62, 1.12);
+        ctx.fillStyle = fogged(color.startsWith('#') ? shade(color, sunShade) : color, a.dist);
+        ctx.beginPath();
+        ctx.moveTo(a.p.x, a.p.y);
+        ctx.lineTo(b.p.x, b.p.y);
+        ctx.lineTo(d.p.x, d.p.y);
+        ctx.lineTo(e.p.x, e.p.y);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawRunway(cam, time) {
+    const hw = RUNWAY.width / 2;
+    const hl = RUNWAY.length / 2;
+    const corners = [
+      [RUNWAY.x - hw, RUNWAY.z - hl], [RUNWAY.x + hw, RUNWAY.z - hl],
+      [RUNWAY.x + hw, RUNWAY.z + hl], [RUNWAY.x - hw, RUNWAY.z + hl],
+    ].map(([x, z]) => project(cam, x, RUNWAY.elevation + 0.15, z));
+    if (corners.some((p) => !p)) return;
+    ctx.fillStyle = fogged(PALETTE.runway, corners[0].z);
+    ctx.beginPath();
+    corners.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = Math.max(1, corners[0].scale * 0.5);
+    for (let i = -5; i <= 5; i += 1) {
+      const z = RUNWAY.z + i * 52;
+      const a = project(cam, RUNWAY.x, RUNWAY.elevation + 0.2, z - 14);
+      const b = project(cam, RUNWAY.x, RUNWAY.elevation + 0.2, z + 14);
+      if (a && b) {
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+    }
+    for (const endSign of [-1, 1]) {
+      for (let i = -2; i <= 2; i += 1) {
+        const a = project(cam, RUNWAY.x + i * 7, RUNWAY.elevation + 0.2, RUNWAY.z + endSign * (hl - 16));
+        const b = project(cam, RUNWAY.x + i * 7, RUNWAY.elevation + 0.2, RUNWAY.z + endSign * (hl - 44));
+        if (a && b) {
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      }
+    }
+    const blink = Math.sin(time * 4) > 0;
+    for (let i = 0; i <= 10; i += 1) {
+      const z = RUNWAY.z - hl + (i / 10) * RUNWAY.length;
+      for (const side of [-1, 1]) {
+        const p = project(cam, RUNWAY.x + side * (hw + 2), RUNWAY.elevation + 0.8, z);
+        if (!p) continue;
+        ctx.fillStyle = blink ? '#ffe9a8' : '#c9a94e';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, clamp(p.scale * 0.55, 1, 5), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawSceneryItem(cam, item, time) {
+    const base = project(cam, item.x, item.y, item.z);
+    if (!base || base.z > 2800) return;
+    const s = base.scale * item.scale;
+    if (item.kind === 'tree') {
+      const h = 11 * s;
+      if (h < 1.2) return;
+      ctx.fillStyle = '#5a4030';
+      ctx.fillRect(base.x - s * 0.35, base.y - h * 0.22, s * 0.7, h * 0.22);
+      ctx.fillStyle = fogged('#2c6136', base.z);
+      for (let tier = 0; tier < 3; tier += 1) {
+        const w = (3.4 - tier * 0.85) * s;
+        const y0 = base.y - h * (0.18 + tier * 0.26);
+        ctx.beginPath();
+        ctx.moveTo(base.x - w, y0);
+        ctx.lineTo(base.x + w, y0);
+        ctx.lineTo(base.x, y0 - h * 0.34);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (item.kind === 'house') {
+      const w = 9 * s;
+      const h = 5.5 * s;
+      if (w < 1.5) return;
+      ctx.fillStyle = fogged('#e8e0cc', base.z);
+      ctx.fillRect(base.x - w / 2, base.y - h, w, h);
+      ctx.fillStyle = fogged('#b5523c', base.z);
+      ctx.beginPath();
+      ctx.moveTo(base.x - w * 0.62, base.y - h);
+      ctx.lineTo(base.x + w * 0.62, base.y - h);
+      ctx.lineTo(base.x, base.y - h * 1.7);
+      ctx.closePath();
+      ctx.fill();
+    } else if (item.kind === 'tower') {
+      const h = 17 * s;
+      ctx.fillStyle = fogged('#d8dde2', base.z);
+      ctx.fillRect(base.x - 1.6 * s, base.y - h, 3.2 * s, h);
+      ctx.fillStyle = '#274b63';
+      ctx.fillRect(base.x - 2.6 * s, base.y - h - 2.4 * s, 5.2 * s, 2.4 * s);
+      if (Math.sin(time * 2.4) > 0.4) {
+        ctx.fillStyle = '#ff5a4d';
+        ctx.beginPath();
+        ctx.arc(base.x, base.y - h - 3.4 * s, Math.max(1.2, s * 0.5), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (item.kind === 'lighthouse') {
+      const h = 26 * s;
+      for (let i = 0; i < 4; i += 1) {
+        ctx.fillStyle = i % 2 ? '#e4574d' : '#f2ede2';
+        ctx.fillRect(base.x - 2 * s, base.y - h * (i + 1) / 4, 4 * s, h / 4);
+      }
+      const beamA = time * 0.7;
+      ctx.fillStyle = 'rgba(255,240,170,0.30)';
+      ctx.beginPath();
+      ctx.moveTo(base.x, base.y - h);
+      ctx.lineTo(base.x + Math.cos(beamA) * 60 * s, base.y - h + Math.sin(beamA) * 8 * s);
+      ctx.lineTo(base.x + Math.cos(beamA) * 60 * s, base.y - h + 5 * s + Math.sin(beamA) * 8 * s);
+      ctx.closePath();
+      ctx.fill();
+    } else if (item.kind === 'hangar') {
+      const w = 20 * s;
+      const h = 8 * s;
+      ctx.fillStyle = fogged('#7d8a96', base.z);
+      ctx.beginPath();
+      ctx.moveTo(base.x - w / 2, base.y);
+      ctx.quadraticCurveTo(base.x, base.y - h * 1.8, base.x + w / 2, base.y);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function drawRing(cam, ring, isNext, time) {
+    const centre = project(cam, ring.x, ring.y, ring.z);
+    if (!centre || centre.z > 3400) return;
+    const right = { x: Math.cos(ring.heading), z: Math.sin(ring.heading) };
+    const points = [];
+    for (let i = 0; i <= 20; i += 1) {
+      const a = (i / 20) * Math.PI * 2;
+      const px = ring.x + right.x * Math.cos(a) * RING.radius;
+      const py = ring.y + Math.sin(a) * RING.radius;
+      const pz = ring.z + right.z * Math.cos(a) * RING.radius;
+      const p = project(cam, px, py, pz);
+      if (!p) return;
+      points.push(p);
+    }
+    if (isNext) {
+      const ground = project(cam, ring.x, Math.max(heightCached(ring.x, ring.z), SEA_LEVEL), ring.z);
+      if (ground) {
+        const grad = ctx.createLinearGradient(0, centre.y, 0, ground.y);
+        grad.addColorStop(0, 'rgba(255,217,77,0.35)');
+        grad.addColorStop(1, 'rgba(255,217,77,0.02)');
+        ctx.fillStyle = grad;
+        const wTop = RING.radius * centre.scale * 0.5;
+        ctx.beginPath();
+        ctx.moveTo(centre.x - wTop, centre.y);
+        ctx.lineTo(centre.x + wTop, centre.y);
+        ctx.lineTo(ground.x + wTop * 0.4, ground.y);
+        ctx.lineTo(ground.x - wTop * 0.4, ground.y);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    const color = ring.done ? PALETTE.ringDone : isNext ? PALETTE.ringNext : PALETTE.ringWait;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = isNext ? 20 + Math.sin(time * 5) * 7 : 8;
+    ctx.globalAlpha = ring.done ? 0.4 : 0.35;
+    ctx.lineWidth = clamp(centre.scale * 2.6, 3, 20);
+    ctx.beginPath();
+    points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.stroke();
+    ctx.globalAlpha = ring.done ? 0.6 : 1;
+    ctx.lineWidth = clamp(centre.scale * 1.3, 1.8, 10);
+    ctx.beginPath();
+    points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = clamp(centre.scale * 0.45, 0.8, 3.5);
+    ctx.beginPath();
+    points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.stroke();
+    ctx.restore();
+    if (isNext) {
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.font = `700 ${clamp(centre.scale * 3.2, 11, 26)}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText('▼', centre.x, centre.y - RING.radius * centre.scale - 8);
+    }
+  }
+
+  function drawTarget(cam, target, time) {
+    const groundY = target.y + 0.3;
+    const points = [];
+    for (let i = 0; i <= 24; i += 1) {
+      const a = (i / 24) * Math.PI * 2;
+      const p = project(cam, target.x + Math.cos(a) * 30, groundY, target.z + Math.sin(a) * 30);
+      if (!p) return;
+      points.push(p);
+    }
+    ctx.strokeStyle = target.done ? PALETTE.ringDone : '#ff8a5c';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.stroke();
+    const centre = project(cam, target.x, groundY, target.z);
+    if (centre) {
+      const pulse = 1 + Math.sin(time * 4) * 0.12;
+      ctx.strokeStyle = 'rgba(255,138,92,0.65)';
+      ctx.beginPath();
+      points.forEach((p, i) => {
+        const x = centre.x + (p.x - centre.x) * pulse * 0.55;
+        const y = centre.y + (p.y - centre.y) * pulse * 0.55;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.fillStyle = '#ff8a5c';
+      ctx.beginPath();
+      ctx.arc(centre.x, centre.y, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawClouds(cam, state, time) {
+    const sorted = clouds
+      .map((cloud) => ({ cloud, p: project(cam, cloud.x + Math.sin(time * 0.01 + cloud.drift) * 40, cloud.y, cloud.z) }))
+      .filter((entry) => entry.p && entry.p.z < 6000)
+      .sort((a, b) => b.p.z - a.p.z);
+    for (const { cloud, p } of sorted) {
+      const w = cloud.scale * p.scale * 0.9;
+      if (w < 8) continue;
+      ctx.fillStyle = 'rgba(255,252,248,0.88)';
+      for (let i = 0; i < cloud.puffs; i += 1) {
+        const off = (i / cloud.puffs - 0.5) * w * 1.5;
+        const r = w * (0.34 - Math.abs(i / cloud.puffs - 0.5) * 0.22);
+        ctx.beginPath();
+        ctx.ellipse(p.x + off, p.y + Math.sin(i * 2.1) * r * 0.18, r, r * 0.42, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = 'rgba(210,222,238,0.5)';
+      ctx.beginPath();
+      ctx.ellipse(p.x, p.y + w * 0.1, w * 0.8, w * 0.16, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function spawnBurst(x, y, z, color, count, speed, life, size) {
+    for (let i = 0; i < count; i += 1) {
+      const a = Math.random() * Math.PI * 2;
+      const b = Math.random() * Math.PI - Math.PI / 2;
+      particles.push({
+        x, y, z,
+        vx: Math.cos(a) * Math.cos(b) * speed * (0.4 + Math.random() * 0.6),
+        vy: Math.sin(b) * speed * 0.6 + 2,
+        vz: Math.sin(a) * Math.cos(b) * speed * (0.4 + Math.random() * 0.6),
+        life: life * (0.6 + Math.random() * 0.7), age: 0, color, size,
+      });
+    }
+  }
+
+  function drawParticles(cam, dt) {
+    for (let i = particles.length - 1; i >= 0; i -= 1) {
+      const part = particles[i];
+      part.age += dt;
+      if (part.age > part.life) {
+        particles.splice(i, 1);
+        continue;
+      }
+      part.x += part.vx * dt;
+      part.y += part.vy * dt;
+      part.z += part.vz * dt;
+      part.vy -= 2.2 * dt;
+      const p = project(cam, part.x, part.y, part.z);
+      if (!p) continue;
+      const fade = 1 - part.age / part.life;
+      ctx.globalAlpha = fade * 0.9;
+      ctx.fillStyle = part.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, clamp(part.size * p.scale, 0.8, 9), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawPlaneChase(state, controls, time) {
+    const cx = VIEW.width / 2;
+    const cy = VIEW.height * 0.585 - state.pitch * 120;
+    const bank = -state.roll * 0.82;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(bank);
+    const w = 360;
+    // Wingtip vapour in hard turns.
+    if (Math.abs(state.roll) > 0.55 && !state.grounded) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.4)';
+      ctx.lineWidth = 3;
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(side * w * 0.5, 4);
+        ctx.quadraticCurveTo(side * w * 0.56, 26, side * w * 0.5, 66);
+        ctx.stroke();
+      }
+    }
+    // Main wing with ailerons that answer the stick.
+    const wingGrad = ctx.createLinearGradient(-w / 2, 0, w / 2, 0);
+    wingGrad.addColorStop(0, '#d94f3d');
+    wingGrad.addColorStop(0.5, '#f2ede2');
+    wingGrad.addColorStop(1, '#d94f3d');
+    ctx.fillStyle = wingGrad;
+    ctx.beginPath();
+    ctx.moveTo(-w / 2, 10);
+    ctx.lineTo(-46, -12);
+    ctx.lineTo(46, -12);
+    ctx.lineTo(w / 2, 10);
+    ctx.lineTo(w / 2 - 8, 24);
+    ctx.lineTo(-w / 2 + 8, 24);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(60,30,20,0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    const ail = (controls ? controls.roll : 0) * 7;
+    ctx.fillStyle = '#b83a2a';
+    ctx.fillRect(-w / 2 + 12, 20 + ail, 62, 7);
+    ctx.fillRect(w / 2 - 74, 20 - ail, 62, 7);
+    // Fuselage, tail and canopy.
+    const bodyGrad = ctx.createLinearGradient(0, -70, 0, 46);
+    bodyGrad.addColorStop(0, '#fbf7ec');
+    bodyGrad.addColorStop(0.55, '#efe6d2');
+    bodyGrad.addColorStop(1, '#cbbfa4');
+    ctx.fillStyle = bodyGrad;
+    ctx.beginPath();
+    ctx.moveTo(-30, 44);
+    ctx.quadraticCurveTo(-34, -20, -13, -58);
+    ctx.lineTo(13, -58);
+    ctx.quadraticCurveTo(34, -20, 30, 44);
+    ctx.quadraticCurveTo(0, 56, -30, 44);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#d94f3d';
+    ctx.beginPath();
+    ctx.moveTo(-64, 46);
+    ctx.lineTo(64, 46);
+    ctx.lineTo(54, 58);
+    ctx.lineTo(-54, 58);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#c73e2c';
+    ctx.beginPath();
+    ctx.moveTo(-6, 44);
+    ctx.lineTo(-6, 8);
+    ctx.quadraticCurveTo(0, -2, 6, 8);
+    ctx.lineTo(6, 44);
+    ctx.closePath();
+    ctx.fill();
+    const canopyGrad = ctx.createLinearGradient(-16, -52, 16, -18);
+    canopyGrad.addColorStop(0, '#bfe6f7');
+    canopyGrad.addColorStop(0.5, '#5f9fc4');
+    canopyGrad.addColorStop(1, '#2d5a78');
+    ctx.fillStyle = canopyGrad;
+    ctx.beginPath();
+    ctx.ellipse(0, -34, 16, 22, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.beginPath();
+    ctx.ellipse(-5, -42, 5, 9, -0.4, 0, Math.PI * 2);
+    ctx.fill();
+    // Propeller disc and spinner at the nose, seen from behind and above.
+    const propSpin = time * (6 + state.throttle * 46);
+    ctx.fillStyle = 'rgba(240,240,235,0.16)';
+    ctx.beginPath();
+    ctx.ellipse(0, -56, 46, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(70,60,50,0.65)';
+    ctx.lineWidth = 3.5;
+    for (let i = 0; i < 2; i += 1) {
+      const a = propSpin + i * Math.PI;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * -43, -56 + Math.sin(a) * 7);
+      ctx.lineTo(Math.cos(a) * 43, -56 - Math.sin(a) * 7);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#8c2f21';
+    ctx.beginPath();
+    ctx.arc(0, -56, 6, 0, Math.PI * 2);
+    ctx.fill();
+    // Gear legs when low or slow; nav lights blink.
+    if (state.grounded || state.speed < 30) {
+      ctx.strokeStyle = '#3a3f46';
+      ctx.lineWidth = 4;
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(side * 22, 34);
+        ctx.lineTo(side * 30, 62);
+        ctx.stroke();
+        ctx.fillStyle = '#22262c';
+        ctx.beginPath();
+        ctx.arc(side * 31, 66, 7, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    const blink = Math.sin(time * 5) > 0.2;
+    ctx.fillStyle = blink ? '#ff5a4d' : '#7a2a24';
+    ctx.beginPath();
+    ctx.arc(-w / 2 + 4, 14, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = blink ? '#5ee08a' : '#2a6b3f';
+    ctx.beginPath();
+    ctx.arc(w / 2 - 4, 14, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawPlaneCockpit(state, time) {
+    const cx = VIEW.width / 2;
+    const cy = VIEW.height * 0.72;
+    const propSpin = time * (6 + state.throttle * 46);
+    ctx.fillStyle = 'rgba(240,240,235,0.14)';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 150, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(70,60,50,0.6)';
+    ctx.lineWidth = 7;
+    for (let i = 0; i < 2; i += 1) {
+      const a = propSpin + i * Math.PI;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * -140, cy + Math.sin(a) * -140);
+      ctx.lineTo(cx + Math.cos(a) * 140, cy + Math.sin(a) * 140);
+      ctx.stroke();
+    }
+    const noseGrad = ctx.createLinearGradient(0, cy - 60, 0, VIEW.height);
+    noseGrad.addColorStop(0, '#d94f3d');
+    noseGrad.addColorStop(1, '#8c2f21');
+    ctx.fillStyle = noseGrad;
+    ctx.beginPath();
+    ctx.moveTo(cx - 95, VIEW.height);
+    ctx.quadraticCurveTo(cx - 60, cy - 30, cx, cy - 44);
+    ctx.quadraticCurveTo(cx + 60, cy - 30, cx + 95, VIEW.height);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#5a2018';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 16, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawParcelsAndBirds(cam, state, time) {
+    for (const target of state.targets) drawTarget(cam, target, time);
+    for (const parcel of state.parcels) {
+      const p = project(cam, parcel.x, parcel.y, parcel.z);
+      if (!p) continue;
+      const s = clamp(p.scale, 0.4, 6);
+      if (!parcel.landed && parcel.vy < -3) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(p.x - 7 * s, p.y - 9 * s);
+        ctx.lineTo(p.x, p.y);
+        ctx.lineTo(p.x + 7 * s, p.y - 9 * s);
+        ctx.stroke();
+        ctx.fillStyle = '#ffd94d';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y - 9 * s, 8 * s, Math.PI, 0);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#c98d4b';
+      ctx.fillRect(p.x - 3.4 * s, p.y - 2 * s, 6.8 * s, 5 * s);
+      ctx.strokeStyle = '#7a5326';
+      ctx.strokeRect(p.x - 3.4 * s, p.y - 2 * s, 6.8 * s, 5 * s);
+    }
+    ctx.strokeStyle = 'rgba(40,45,55,0.85)';
+    ctx.lineWidth = 2;
+    for (const bird of state.birds) {
+      const p = project(cam, bird.x, bird.y, bird.z);
+      if (!p || p.z > 1600) continue;
+      const flap = Math.sin(time * 9 + bird.phase) * 4 * p.scale;
+      const w = 5 * p.scale;
+      ctx.beginPath();
+      ctx.moveTo(p.x - w, p.y + flap);
+      ctx.quadraticCurveTo(p.x - w * 0.3, p.y - 2 * p.scale, p.x, p.y);
+      ctx.quadraticCurveTo(p.x + w * 0.3, p.y - 2 * p.scale, p.x + w, p.y + flap);
+      ctx.stroke();
+    }
+  }
+
+  function draw(state, ui) {
+    const time = state.time;
+    const dt = clamp(time - lastTime, 0, 0.1);
+    lastTime = time;
+    const cam = makeCamera(state, ui.camera, dt || 0.016);
+    if (ui.events & 1 || ui.events & 2) {
+      const ring = state.rings[Math.max(0, state.nextRing - 1)];
+      if (ring) spawnBurst(ring.x, ring.y, ring.z, '#ffd94d', 26, 9, 0.9, 0.5);
+    }
+    if (ui.events & 8) spawnBurst(state.x, state.y - 1, state.z, '#e8dcc0', 20, 5, 0.8, 0.7);
+    if (ui.events & 4) spawnBurst(state.x, state.y + 1, state.z, '#ff7a4d', 40, 8, 1.6, 0.9);
+    drawSky(state, cam);
+    drawTerrain(state, cam, time);
+    drawRunway(cam, time);
+    const visible = scenery
+      .map((item) => ({ item, d: Math.hypot(item.x - state.x, item.z - state.z) }))
+      .filter((entry) => entry.d < 2900)
+      .sort((a, b) => b.d - a.d);
+    for (const entry of visible) drawSceneryItem(cam, entry.item, time);
+    for (let i = state.rings.length - 1; i >= 0; i -= 1) {
+      drawRing(cam, state.rings[i], i === state.nextRing, time);
+    }
+    drawParcelsAndBirds(cam, state, time);
+    drawClouds(cam, state, time);
+    drawParticles(cam, dt || 0.016);
+    if (state.crashed) {
+      if (Math.random() < 0.4) spawnBurst(state.x, state.y + 1, state.z, '#555b63', 2, 2, 2.2, 1.1);
+    } else if (ui.camera === CAMERA_COCKPIT) {
+      drawPlaneCockpit(state, time);
+    } else {
+      drawPlaneChase(state, ui.controls, time);
+    }
+    // Soft vignette keeps the eye on the aeroplane.
+    const vig = ctx.createRadialGradient(VIEW.width / 2, VIEW.height / 2, VIEW.height * 0.42, VIEW.width / 2, VIEW.height / 2, VIEW.height * 0.95);
+    vig.addColorStop(0, 'rgba(10,16,28,0)');
+    vig.addColorStop(1, 'rgba(10,16,28,0.22)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    return { project: (x, y, z) => project(cam, x, y, z), cam };
+  }
+
+  return { draw, heightAt: heightCached };
+}

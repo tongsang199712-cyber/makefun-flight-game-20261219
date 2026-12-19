@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skyline Courier — a small aeroplane over a golden bay</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0d1420; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #game {
+    width: min(100vw, 160vh);
+    height: min(100vh, 62.5vw);
+    display: block;
+    touch-action: none;
+    background: #7fb2dd;
+  }
+  /* Read aloud, never shown: the status line screen readers announce. */
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="800" aria-label="Skyline Courier flight game: steer with arrow keys or mouse, Shift and Ctrl for throttle, thread the rings and land on the runway"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
