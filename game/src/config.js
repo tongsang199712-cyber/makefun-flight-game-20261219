@@ -132,10 +132,10 @@ export const MISSIONS = [
 // Golden hour over a teal bay. One palette for sky, sea, island and instruments so
 // the whole frame reads as a single late-afternoon moment.
 export const PALETTE = {
-  skyTop: '#2b5ea7',
-  skyMid: '#7fb2dd',
-  skyLow: '#f6c98b',
-  horizon: '#f9dcb2',
+  skyTop: '#274e8f',
+  skyMid: '#7ea8d8',
+  skyLow: '#f2b47e',
+  horizon: '#f9d9a8',
   sun: '#fff3c4',
   sunGlitter: '#ffe9b0', // the specular path the low sun lays on the water
   waterDeep: '#1d5f7a',
@@ -144,9 +144,11 @@ export const PALETTE = {
   foam: '#fdf6e3',
   sand: '#e8d29a',
   grassLow: '#69a854',
+  grassDry: '#b5a55e', // sun-cured patches that break up the lowland green
   grassHigh: '#4c8a44',
   forest: '#2f6b3a',
   rock: '#8a7f72',
+  cliff: '#77665a', // steep faces the low sun cannot reach
   snow: '#f4f7f5',
   runway: '#3c4148',
   panel: '#10151d',

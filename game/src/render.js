@@ -169,14 +169,22 @@ export function createRenderer(canvas, seed) {
   function drawSky(state, cam, time) {
     const grad = ctx.createLinearGradient(0, 0, 0, VIEW.height);
     grad.addColorStop(0, PALETTE.skyTop);
-    grad.addColorStop(0.42, PALETTE.skyMid);
-    grad.addColorStop(0.62, PALETTE.skyLow);
-    grad.addColorStop(0.72, PALETTE.horizon);
+    grad.addColorStop(0.34, PALETTE.skyMid);
+    grad.addColorStop(0.52, PALETTE.skyLow);
+    grad.addColorStop(0.64, PALETTE.horizon);
     grad.addColorStop(1, PALETTE.horizon);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, VIEW.width, VIEW.height);
     const sun = project(cam, cam.pos.x + SUN_DIR.x * 4000, cam.pos.y + SUN_DIR.y * 4000, cam.pos.z + SUN_DIR.z * 4000);
     if (sun) {
+      // A wide warm halo so the golden hour reads even in a thumbnail: the
+      // outer wash tints the whole quarter of sky around the low sun.
+      const halo = ctx.createRadialGradient(sun.x, sun.y, 10, sun.x, sun.y, 560);
+      halo.addColorStop(0, 'rgba(255,214,140,0.34)');
+      halo.addColorStop(0.45, 'rgba(255,190,120,0.14)');
+      halo.addColorStop(1, 'rgba(255,190,120,0)');
+      ctx.fillStyle = halo;
+      ctx.fillRect(sun.x - 570, sun.y - 570, 1140, 1140);
       const glow = ctx.createRadialGradient(sun.x, sun.y, 4, sun.x, sun.y, 280);
       glow.addColorStop(0, 'rgba(255,244,200,0.95)');
       glow.addColorStop(0.18, 'rgba(255,226,160,0.55)');
@@ -227,18 +235,38 @@ export function createRenderer(canvas, seed) {
   }
 
   function biomeColor(biome, slope, x, z) {
+    // Steep ground sheds its vegetation: grass and forest blend toward bare
+    // cliff as the slope rises, so hillsides read as landform instead of one
+    // flat green wall. Gentle lowland gets sun-cured dry patches from a
+    // low-frequency noise, breaking the uniform green at a glance.
+    const cliffBlend = clamp((slope - 0.42) / 0.5, 0, 1);
     switch (biome) {
       case 'deep': return PALETTE.waterDeep;
       case 'shallow': return PALETTE.waterShallow;
       case 'lagoon': return PALETTE.waterLagoon;
       case 'sand': return PALETTE.sand;
-      case 'forest': return shade(PALETTE.forest, 0.9 + hash2(Math.floor(x / 60), Math.floor(z / 60), seed) * 0.25);
-      case 'rock': return shade(PALETTE.rock, 0.85 + slope * 0.3);
+      case 'forest': {
+        const base = shade(PALETTE.forest, 0.9 + hash2(Math.floor(x / 60), Math.floor(z / 60), seed) * 0.25);
+        return cliffBlend > 0 ? mixColor(base, PALETTE.cliff, cliffBlend * 0.75) : base;
+      }
+      case 'rock': {
+        // Strata: alternating bands and cell patchiness so a big cliff face
+        // reads as layered stone, not one flat wall of grey.
+        const band = Math.sin((x * 0.11 + z * 0.07)) * 0.5 + 0.5;
+        const patch = hash2(Math.floor(x / 46), Math.floor(z / 46), seed + 17);
+        return mixColor(shade(PALETTE.rock, 0.8 + band * 0.22 + patch * 0.14), PALETTE.cliff, patch * 0.35);
+      }
       case 'snow': return PALETTE.snow;
-      case 'grassHigh': return shade(PALETTE.grassHigh, 0.92 + hash2(Math.floor(x / 90), Math.floor(z / 90), seed + 2) * 0.16);
+      case 'grassHigh': {
+        const base = shade(PALETTE.grassHigh, 0.92 + hash2(Math.floor(x / 90), Math.floor(z / 90), seed + 2) * 0.16);
+        return cliffBlend > 0 ? mixColor(base, PALETTE.cliff, cliffBlend * 0.8) : base;
+      }
       default: {
         const mow = (Math.floor(x / 64) + Math.floor(z / 64)) % 2 === 0 ? 1.018 : 0.982;
-        return shade(PALETTE.grassLow, mow * (0.96 + hash2(Math.floor(x / 70), Math.floor(z / 70), seed + 4) * 0.09));
+        let base = shade(PALETTE.grassLow, mow * (0.96 + hash2(Math.floor(x / 70), Math.floor(z / 70), seed + 4) * 0.09));
+        const dry = fractalNoise(x / 420, z / 420, seed + 31, 2);
+        if (dry > 0.52) base = mixColor(base, PALETTE.grassDry, clamp((dry - 0.52) / 0.3, 0, 1) * 0.55);
+        return cliffBlend > 0 ? mixColor(base, PALETTE.cliff, cliffBlend * 0.8) : base;
       }
     }
   }
