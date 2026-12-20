@@ -1,4 +1,4 @@
-// Skyline Courier hand-in (Node 22, standard library only). The game is the game/
+// Skyline Courier v4 hand-in (Node 22, standard library only). The game is the game/
 // folder beside this file: plain static files a desktop browser plays offline, with
 // no build step and no network request. This program copies game/ and screenshots/
 // to /output and writes /output/dossier.json with the vendored make.fun library,
@@ -17,8 +17,6 @@ import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-g
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Fail loudly and early if the entry is incomplete: a missing index.html here is a
-// packaging mistake, and the dossier error for it is harder to read than this one.
 const entryPage = join(here, 'game', 'index.html');
 if (!existsSync(entryPage)) {
   console.error('main.ts: game/index.html is missing; nothing to hand in');

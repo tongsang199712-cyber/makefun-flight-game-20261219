@@ -1,165 +1,92 @@
-// Sound, all synthesised with WebAudio — no samples, nothing to download. A puttering
-// piston engine whose note follows the throttle, wind that rises with airspeed and
-// gusts, a two-tone stall horn, and short musical figures for rings, landings and
-// deliveries. Everything runs through one gentle compressor so stacked effects never
-// clip, and the whole graph is built lazily on the first user gesture.
+// Synthesised sound: engine hum tied to throttle, wind by airspeed, chimes for
+// rings, a stall horn, and a small jingle for a job done. WebAudio only — the
+// game ships no audio files.
+
 export function createAudio() {
-  let ctx = null;
-  let master = null;
-  let engineOsc = null;
-  let engineGain = null;
-  let putterGain = null;
-  let windGain = null;
-  let windFilter = null;
-  let muted = false;
+  const audio = { ctx: null, muted: false, engine: null, wind: null, master: null };
+  return audio;
+}
 
-  function ensure() {
-    if (ctx) {
-      if (ctx.state === 'suspended') ctx.resume();
-      return true;
-    }
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return false;
-    ctx = new AC();
-    master = ctx.createDynamicsCompressor();
-    master.threshold.value = -18;
-    master.ratio.value = 6;
-    master.connect(ctx.destination);
-    // Engine: a sawtooth through a lowpass, amplitude-chopped by a slow LFO so it
-    // putters like a small piston engine instead of humming like a synth pad.
-    engineOsc = ctx.createOscillator();
-    engineOsc.type = 'sawtooth';
-    engineOsc.frequency.value = 55;
-    const engineFilter = ctx.createBiquadFilter();
-    engineFilter.type = 'lowpass';
-    engineFilter.frequency.value = 420;
-    putterGain = ctx.createGain();
-    putterGain.gain.value = 0.75;
-    const putter = ctx.createOscillator();
-    putter.type = 'square';
-    putter.frequency.value = 11;
-    const putterDepth = ctx.createGain();
-    putterDepth.gain.value = 0.25;
-    putter.connect(putterDepth).connect(putterGain.gain);
-    engineGain = ctx.createGain();
-    engineGain.gain.value = 0;
-    engineOsc.connect(engineFilter).connect(putterGain).connect(engineGain).connect(master);
-    engineOsc.start();
-    putter.start();
-    // Wind: looped noise through a bandpass whose centre climbs with airspeed.
-    const noiseLen = ctx.sampleRate * 2;
-    const buffer = ctx.createBuffer(1, noiseLen, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < noiseLen; i += 1) data[i] = Math.random() * 2 - 1;
-    const wind = ctx.createBufferSource();
-    wind.buffer = buffer;
-    wind.loop = true;
-    windFilter = ctx.createBiquadFilter();
-    windFilter.type = 'bandpass';
-    windFilter.frequency.value = 700;
-    windFilter.Q.value = 0.6;
-    windGain = ctx.createGain();
-    windGain.gain.value = 0;
-    wind.connect(windFilter).connect(windGain).connect(master);
-    wind.start();
-    return true;
-  }
+export function ensureAudio(audio) {
+  if (audio.ctx) { if (audio.ctx.state === 'suspended') audio.ctx.resume(); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  const ctx = new AC();
+  audio.ctx = ctx;
+  audio.master = ctx.createGain();
+  audio.master.gain.value = 0.5;
+  audio.master.connect(ctx.destination);
 
-  function blip(freq, dur, type, gain, slideTo, delay) {
-    if (!ensure() || muted) return;
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    const now = ctx.currentTime + (delay ?? 0);
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, now);
-    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, now + dur);
-    g.gain.setValueAtTime(0.0001, now);
-    g.gain.exponentialRampToValueAtTime(gain, now + 0.012);
-    g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
-    osc.connect(g).connect(master);
-    osc.start(now);
-    osc.stop(now + dur + 0.03);
-  }
+  // Engine: two detuned saws through a lowpass, pitch follows RPM.
+  const engGain = ctx.createGain(); engGain.gain.value = 0.0;
+  const engFilter = ctx.createBiquadFilter(); engFilter.type = 'lowpass'; engFilter.frequency.value = 420;
+  const o1 = ctx.createOscillator(); o1.type = 'sawtooth'; o1.frequency.value = 62;
+  const o2 = ctx.createOscillator(); o2.type = 'square'; o2.frequency.value = 31;
+  o1.connect(engFilter); o2.connect(engFilter);
+  engFilter.connect(engGain); engGain.connect(audio.master);
+  o1.start(); o2.start();
+  audio.engine = { o1, o2, gain: engGain, filter: engFilter };
 
-  // Continuous flight sound. Gusts breathe through the wind gain so turbulence is
-  // audible a moment before it is visible on the horizon.
-  function setFlight(throttle, speed, running, gust) {
-    if (!ctx || muted) return;
-    const now = ctx.currentTime;
-    engineOsc.frequency.setTargetAtTime(48 + throttle * 95 + speed * 0.25, now, 0.08);
-    engineGain.gain.setTargetAtTime(running ? 0.026 + throttle * 0.05 : 0, now, 0.12);
-    const gustLift = 1 + Math.max(0, gust ?? 0) * 0.35;
-    windGain.gain.setTargetAtTime(running ? Math.min(0.1, speed * 0.0016) * gustLift : 0, now, 0.2);
-    windFilter.frequency.setTargetAtTime(500 + speed * 14, now, 0.2);
-  }
+  // Wind: looping filtered noise, gain follows airspeed.
+  const len = ctx.sampleRate * 2;
+  const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+  const noise = ctx.createBufferSource(); noise.buffer = buf; noise.loop = true;
+  const windFilter = ctx.createBiquadFilter(); windFilter.type = 'bandpass'; windFilter.frequency.value = 700; windFilter.Q.value = 0.6;
+  const windGain = ctx.createGain(); windGain.gain.value = 0;
+  noise.connect(windFilter); windFilter.connect(windGain); windGain.connect(audio.master);
+  noise.start();
+  audio.wind = { gain: windGain, filter: windFilter };
+}
 
-  function ring(threaded, streak) {
-    blip(threaded ? 880 : 660, 0.16, 'sine', 0.12);
-    blip(threaded ? 1318 : 990, 0.22, 'sine', 0.09, null, 0.05);
-    if (threaded) blip(1760, 0.3, 'triangle', 0.07, null, 0.1);
-    if (threaded && (streak ?? 0) >= 2) blip(2217, 0.34, 'triangle', 0.06, null, 0.16);
-  }
-  function land() {
-    // Tyre chirp, then the little two-note "we're down" figure.
-    blip(2100, 0.07, 'sawtooth', 0.035, 1400);
-    blip(180, 0.18, 'triangle', 0.12, 90, 0.03);
-    blip(523, 0.14, 'sine', 0.06, null, 0.06);
-  }
-  function butter() {
-    land();
-    blip(784, 0.16, 'sine', 0.08, null, 0.12);
-    blip(1046, 0.26, 'sine', 0.08, null, 0.2);
-  }
-  function scrape() {
-    blip(140, 0.25, 'square', 0.08, 70);
-    blip(95, 0.3, 'sawtooth', 0.05, 55, 0.02);
-  }
-  function crash() {
-    blip(90, 0.7, 'sawtooth', 0.16, 32);
-    blip(55, 0.9, 'square', 0.1, 28);
-    blip(320, 0.18, 'square', 0.07, 60);
-  }
-  function drop() {
-    blip(700, 0.35, 'sine', 0.06, 240);
-  }
-  function delivered() {
-    blip(659, 0.14, 'sine', 0.1);
-    blip(784, 0.14, 'sine', 0.1, null, 0.09);
-    blip(1046, 0.3, 'sine', 0.1, null, 0.18);
-  }
-  // The stall horn: a blunt two-tone buzz, pitched to be impossible to ignore and
-  // short enough to repeat while the buffet lasts.
-  function stall() {
-    blip(392, 0.09, 'square', 0.045);
-    blip(330, 0.09, 'square', 0.045, null, 0.1);
-  }
-  // Entering lift: a soft rising figure, the sound of free altitude.
-  function thermal() {
-    blip(523, 0.22, 'sine', 0.07, 784);
-    blip(784, 0.3, 'triangle', 0.06, 1046, 0.09);
-  }
-  function lowFuel() {
-    blip(587, 0.12, 'triangle', 0.09);
-    blip(587, 0.12, 'triangle', 0.09, null, 0.16);
-  }
-  function complete() {
-    blip(523, 0.16, 'triangle', 0.1);
-    blip(659, 0.16, 'triangle', 0.1, null, 0.11);
-    blip(784, 0.16, 'triangle', 0.1, null, 0.22);
-    blip(1046, 0.4, 'triangle', 0.11, null, 0.33);
-    blip(1318, 0.44, 'sine', 0.07, null, 0.44);
-  }
-  function toggleMute() {
-    muted = !muted;
-    if (muted && ctx) {
-      engineGain.gain.value = 0;
-      windGain.gain.value = 0;
-    }
-    return muted;
-  }
+export function updateAudio(audio, world) {
+  if (!audio.ctx || !world.plane) return;
+  const p = world.plane;
+  const flying = world.phase === 'flying';
+  const rpm = 520 + p.throttle * 1500;
+  const t = audio.ctx.currentTime;
+  audio.engine.o1.frequency.setTargetAtTime(rpm / 30, t, 0.08);
+  audio.engine.o2.frequency.setTargetAtTime(rpm / 60, t, 0.08);
+  audio.engine.filter.frequency.setTargetAtTime(300 + p.throttle * 700, t, 0.1);
+  audio.engine.gain.gain.setTargetAtTime(flying && !audio.muted ? 0.05 + p.throttle * 0.06 : 0, t, 0.1);
+  audio.wind.gain.gain.setTargetAtTime(flying && !audio.muted ? Math.min(0.14, p.speed / 500) : 0, t, 0.15);
+  audio.wind.filter.frequency.setTargetAtTime(400 + p.speed * 9, t, 0.2);
+}
 
-  return {
-    ensure, setFlight, ring, land, butter, scrape, crash, drop,
-    delivered, stall, thermal, lowFuel, complete, toggleMute,
-  };
+function tone(audio, freq, dur, type = 'sine', gain = 0.16, delay = 0, slide = 0) {
+  if (!audio.ctx || audio.muted) return;
+  const ctx = audio.ctx;
+  const t0 = ctx.currentTime + delay;
+  const osc = ctx.createOscillator();
+  const g = ctx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t0);
+  if (slide) osc.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t0 + dur);
+  g.gain.setValueAtTime(0, t0);
+  g.gain.linearRampToValueAtTime(gain, t0 + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+  osc.connect(g); g.connect(audio.master);
+  osc.start(t0); osc.stop(t0 + dur + 0.05);
+}
+
+export function playEvent(audio, event) {
+  if (!audio.ctx || !event) return;
+  switch (event) {
+    case 'ring': tone(audio, 880, 0.22, 'sine', 0.16); tone(audio, 1318, 0.3, 'sine', 0.12, 0.07); break;
+    case 'threaded':
+      tone(audio, 880, 0.16, 'sine', 0.16); tone(audio, 1174, 0.16, 'sine', 0.16, 0.07);
+      tone(audio, 1568, 0.3, 'sine', 0.16, 0.14); break;
+    case 'nearmiss': tone(audio, 392, 0.2, 'triangle', 0.1); break;
+    case 'drop': tone(audio, 700, 0.4, 'sine', 0.07, 0, -420); break;
+    case 'parcelHit': tone(audio, 659, 0.18, 'sine', 0.16); tone(audio, 988, 0.28, 'sine', 0.14, 0.08); break;
+    case 'parcelMiss': tone(audio, 220, 0.25, 'triangle', 0.1); break;
+    case 'landed': tone(audio, 330, 0.12, 'triangle', 0.12); tone(audio, 523, 0.2, 'sine', 0.1, 0.06); break;
+    case 'crash': tone(audio, 120, 0.5, 'sawtooth', 0.2, 0, -70); tone(audio, 60, 0.6, 'square', 0.14, 0.02, -30); break;
+    case 'complete':
+      [523, 659, 784, 1046].forEach((f, i) => tone(audio, f, 0.34, 'sine', 0.15, i * 0.11));
+      break;
+    case 'stall': tone(audio, 1046, 0.14, 'square', 0.05); break;
+    case 'click': tone(audio, 660, 0.06, 'sine', 0.08); break;
+  }
 }

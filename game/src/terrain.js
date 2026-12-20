@@ -1,183 +1,157 @@
-// The island: a heightfield with a bay, beaches, a mountain spine, a lagoon islet
-// and one runway field. Everything the renderer and the physics ask about the ground
-// goes through heightAt and biomeAt, so the picture and the collision never disagree.
-import { fractalNoise, hash2, ridgedNoise } from './random.js';
-import { SEA_LEVEL, WORLD } from './config.js';
+// The island: an analytic heightfield (no stored map) plus seeded scenery placement.
+// One island in a bay: a mountain spine running north-east, a lagoon islet, beaches,
+// a village by the strip and a lighthouse point. Height is a pure function of (x, z)
+// so physics, renderer and screenshots always agree.
 
-// Home field: a north-south strip on the island's west shoulder, flat enough to
-// forgive a first landing, short enough to punish a floaty one.
-export const RUNWAY = { x: -900, z: 0, heading: 0, length: 620, width: 46, elevation: 6 };
-const ISLAND_R = WORLD.size * 0.42;
-// A small islet south-east of the bay, low and sandy, with a lagoon on its lee side.
-const ISLET = { x: 2150, z: 2450, radius: 620 };
+import { WORLD, clamp, lerp } from './config.js';
 
-function islandMask(x, z) {
-  const d = Math.hypot(x, z) / ISLAND_R;
-  const fall = Math.max(0, 1 - d * d);
-  return fall * fall;
+export function makeRng(seed) {
+  let s = (seed >>> 0) || 1;
+  return function rng() {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
 }
 
-function isletMask(x, z) {
-  const d = Math.hypot(x - ISLET.x, z - ISLET.z) / ISLET.radius;
-  const fall = Math.max(0, 1 - d * d);
-  return fall * fall;
+function hash2(x, z) {
+  let h = Math.sin(x * 127.1 + z * 311.7) * 43758.5453;
+  return h - Math.floor(h);
 }
 
-export function rawHeight(x, z, seed) {
-  const mask = islandMask(x, z);
-  const hills = fractalNoise(x / 1400, z / 1400, seed, 4);
-  const detail = fractalNoise(x / 260, z / 260, seed + 7, 3);
-  // The spine: ridged noise gives the island a crest the snow line can follow,
-  // instead of one anonymous dome.
-  const ridge = Math.pow(ridgedNoise(x / 2600 + 9, z / 2600 - 4, seed + 21, 3), 1.6);
-  let h = -26 + mask * (hills * 150 + detail * 22 + ridge * 235);
-  // A bay bites into the south-west coast so the water reads as a place, not a rim.
-  const bay = Math.exp(-(((x + 1500) / 1500) ** 2 + ((z - 1900) / 1100) ** 2));
-  h -= bay * 60;
-  // The islet rises just clear of the swell; its lagoon side stays shallow.
-  const islet = isletMask(x, z);
-  if (islet > 0) {
-    const isletH = -8 + islet * (26 + fractalNoise(x / 300, z / 300, seed + 53, 2) * 14);
-    h = Math.max(h, isletH);
+function valueNoise(x, z) {
+  const xi = Math.floor(x), zi = Math.floor(z);
+  const xf = x - xi, zf = z - zi;
+  const u = xf * xf * (3 - 2 * xf), v = zf * zf * (3 - 2 * zf);
+  return lerp(
+    lerp(hash2(xi, zi), hash2(xi + 1, zi), u),
+    lerp(hash2(xi, zi + 1), hash2(xi + 1, zi + 1), u), v);
+}
+
+function fbm(x, z, octaves) {
+  let sum = 0, amp = 0.5, f = 1, norm = 0;
+  for (let i = 0; i < octaves; i++) {
+    sum += amp * valueNoise(x * f, z * f);
+    norm += amp; amp *= 0.5; f *= 2.13;
   }
+  return sum / norm;
+}
+
+function ridged(x, z) {
+  const n = fbm(x, z, 4);
+  return 1 - Math.abs(n * 2 - 1);
+}
+
+// Island mask: two overlapping lobes (main island + lagoon islet to the south-east).
+function islandMask(x, z) {
+  const d1 = Math.hypot(x * 0.82, z * 1.05) / 2100;
+  const d2 = Math.hypot(x - 1500, z + 1250) / 620;
+  const d3 = Math.hypot(x + 1700, z - 1500) / 520;
+  const m = Math.max(1 - d1 * d1, (1 - d2 * d2) * 0.55, (1 - d3 * d3) * 0.5);
+  return clamp(m, 0, 1);
+}
+
+export function terrainHeight(x, z) {
+  const mask = islandMask(x, z);
+  if (mask <= 0) return -14 - fbm(x * 0.001, z * 0.001, 2) * 10;
+  const hills = fbm(x * 0.0016 + 7, z * 0.0016 - 3, 4);
+  const spine = Math.pow(ridged(x * 0.0009 - 2, z * 0.0009 + 5), 2.2);
+  const ridgeLine = Math.exp(-Math.pow((x * 0.55 - z * 0.83 + 260) / 620, 2));
+  let h = mask * (6 + hills * 46 + spine * ridgeLine * 210);
+  h = h * Math.pow(mask, 0.55) - (1 - mask) * 16;
+  // Flatten the airfield shelf so the strip sits on honest flat ground.
+  const rw = WORLD.runway;
+  const dStrip = Math.hypot(x - rw.x, (z - rw.z) * 0.42);
+  const flat = clamp(1 - (dStrip - 190) / 260, 0, 1);
+  if (flat > 0) h = lerp(h, 9, flat * flat);
+  const dVillage = Math.hypot(x - WORLD.village.x, z - WORLD.village.z);
+  const vf = clamp(1 - (dVillage - 120) / 220, 0, 1);
+  if (vf > 0) h = lerp(h, 11, vf * vf * 0.85);
   return h;
 }
 
-// The runway is carved into the heightfield with a feathered blend, so the approach
-// over the threshold is smooth ground rather than a cliff edge in the mesh.
-function runwayBlend(x, z) {
-  const dx = x - RUNWAY.x;
-  const dz = z - RUNWAY.z;
-  const along = Math.abs(dz);
-  const across = Math.abs(dx);
-  const feather = 190;
-  const d = Math.max(along - RUNWAY.length / 2, across - RUNWAY.width / 2, 0);
-  if (d <= 0) return 1;
-  if (d >= feather) return 0;
-  const t = 1 - d / feather;
-  return t * t * (3 - 2 * t);
-}
-
-export function heightAt(x, z, seed) {
-  const natural = rawHeight(x, z, seed);
-  const blend = runwayBlend(x, z);
-  if (blend <= 0) return natural;
-  return natural * (1 - blend) + RUNWAY.elevation * blend;
-}
-
-// How far the seabed sits below the surface, for water colour and the renderer's
-// foam line. Positive on land.
-export function waterDepthAt(x, z, seed) {
-  return SEA_LEVEL - heightAt(x, z, seed);
-}
-
-export function slopeAt(x, z, seed) {
+export function terrainSlope(x, z) {
   const e = 14;
-  const dx = heightAt(x + e, z, seed) - heightAt(x - e, z, seed);
-  const dz = heightAt(x, z + e, seed) - heightAt(x, z - e, seed);
+  const dx = terrainHeight(x + e, z) - terrainHeight(x - e, z);
+  const dz = terrainHeight(x, z + e) - terrainHeight(x, z - e);
   return Math.hypot(dx, dz) / (2 * e);
 }
 
-// Biomes drive both colour and the landing rules' idea of "rough". The lagoon ring
-// around the islet gets its own shallow turquoise so it reads from altitude.
-export function biomeAt(x, z, seed) {
-  const h = heightAt(x, z, seed);
-  if (h < SEA_LEVEL) {
-    if (h > -5 && isletMask(x, z) > 0.12) return 'lagoon';
-    return h < SEA_LEVEL - 6 ? 'deep' : 'shallow';
-  }
-  if (h < 4) return 'sand';
-  const slope = slopeAt(x, z, seed);
-  if (h > 190) return slope > 0.55 ? 'rock' : 'snow';
-  if (slope > 0.62) return 'rock';
-  const grove = fractalNoise(x / 520, z / 520, seed + 41, 2);
-  if (grove > 0.58 && h > 10) return 'forest';
-  return h > 70 ? 'grassHigh' : 'grassLow';
+export function onRunway(x, z, pad = 0) {
+  const rw = WORLD.runway;
+  return Math.abs(x - rw.x) <= rw.width / 2 + pad && Math.abs(z - rw.z) <= rw.length / 2 + pad;
 }
 
-export function onRunway(x, z) {
-  return Math.abs(x - RUNWAY.x) <= RUNWAY.width / 2 && Math.abs(z - RUNWAY.z) <= RUNWAY.length / 2;
-}
-
-// Smallest angle between a heading and the strip, either direction: landing downwind
-// is legal here, just unwise in a crosswind.
-export function runwayAlignment(heading) {
-  const diff = Math.abs(((heading - RUNWAY.heading) % (Math.PI * 2) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
-  return Math.min(diff, Math.PI - diff);
-}
-
-// Deterministic scenery scatter: pines on forest cells, a village by the field, a
-// lighthouse on the point, a windmill on the ridge and sailboats anchored in the
-// bay. The renderer projects these; the physics ignores them.
-export function scatterScenery(seed) {
-  const items = [];
-  const cell = 130;
-  for (let gx = -34; gx <= 34; gx += 1) {
-    for (let gz = -34; gz <= 34; gz += 1) {
-      const x = gx * cell + (hash2(gx, gz, seed + 3) - 0.5) * cell * 0.8;
-      const z = gz * cell + (hash2(gz, gx, seed + 5) - 0.5) * cell * 0.8;
-      const biome = biomeAt(x, z, seed);
-      if (biome === 'forest' && hash2(gx * 3, gz * 7, seed + 9) > 0.2) {
-        items.push({ kind: 'tree', x, z, y: heightAt(x, z, seed), scale: 0.9 + hash2(gx, gz, seed + 11) * 0.8 });
-        // Pines grow in stands, not single file: most forest cells get a
-        // companion or two offset by a few metres, so groves read as woods
-        // from the air instead of a scatter of lone cones.
-        if (hash2(gx * 11, gz * 5, seed + 21) > 0.35) {
-          const ox = x + (hash2(gx, gz * 3, seed + 23) - 0.5) * 44;
-          const oz = z + (hash2(gx * 3, gz, seed + 25) - 0.5) * 44;
-          items.push({ kind: 'tree', x: ox, z: oz, y: heightAt(ox, oz, seed), scale: 0.7 + hash2(gx * 7, gz, seed + 27) * 0.6 });
-        }
-        if (hash2(gx * 13, gz * 7, seed + 29) > 0.62) {
-          const ox = x + (hash2(gx * 5, gz * 7, seed + 33) - 0.5) * 60;
-          const oz = z + (hash2(gx * 7, gz * 5, seed + 35) - 0.5) * 60;
-          items.push({ kind: 'tree', x: ox, z: oz, y: heightAt(ox, oz, seed), scale: 0.6 + hash2(gx, gz * 11, seed + 37) * 0.5 });
-        }
-      } else if (biome === 'grassLow' && hash2(gx * 5, gz * 2, seed + 13) > 0.9) {
-        items.push({ kind: 'tree', x, z, y: heightAt(x, z, seed), scale: 0.85 });
-      } else if (biome === 'sand' && hash2(gx * 7, gz * 3, seed + 17) > 0.88) {
-        items.push({ kind: 'palm', x, z, y: heightAt(x, z, seed), scale: 0.8 + hash2(gx, gz, seed + 19) * 0.4 });
-      }
-    }
+// Seeded scenery: trees in groves, village houses, boats, balloons, clouds, buoys.
+export function buildScenery(seed) {
+  const rng = makeRng(seed * 7919 + 13);
+  const trees = [], houses = [], boats = [], balloons = [], clouds = [], buoys = [];
+  let guard = 0;
+  while (trees.length < 340 && guard++ < 6000) {
+    const x = (rng() - 0.5) * 4600, z = (rng() - 0.5) * 4600;
+    const h = terrainHeight(x, z);
+    if (h < 3 || h > 120 || onRunway(x, z, 60)) continue;
+    if (Math.hypot(x - WORLD.village.x, z - WORLD.village.z) < 150) continue;
+    trees.push({ x, z, h, s: 0.75 + rng() * 0.9, tone: rng() });
   }
-  const village = [
-    [-760, -420], [-700, -360], [-820, -300], [-660, -470], [-780, 430], [-710, 380], [-840, 350],
-  ];
-  for (const [x, z] of village) {
-    items.push({ kind: 'house', x, z, y: heightAt(x, z, seed), scale: 1 });
+  for (let i = 0; i < 26; i++) {
+    const a = rng() * Math.PI * 2, r = 30 + rng() * 150;
+    const x = WORLD.village.x + Math.cos(a) * r, z = WORLD.village.z + Math.sin(a) * r * 0.7;
+    houses.push({ x, z, h: terrainHeight(x, z), rot: rng() * Math.PI, s: 0.8 + rng() * 0.5, tone: rng() });
   }
-  items.push({ kind: 'tower', x: RUNWAY.x + 90, z: -120, y: heightAt(RUNWAY.x + 90, -120, seed), scale: 1 });
-  items.push({ kind: 'lighthouse', x: -2350, z: 2350, y: heightAt(-2350, 2350, seed), scale: 1.3 });
-  items.push({ kind: 'hangar', x: RUNWAY.x + 110, z: 190, y: heightAt(RUNWAY.x + 110, 190, seed), scale: 1 });
-  // The windmill sits where the ridge catches the sea breeze; its sails turn with
-  // the same wind the simulation flies in, a free windsock for the observant.
-  items.push({ kind: 'windmill', x: 420, z: -980, y: heightAt(420, -980, seed), scale: 1 });
-  // Anchored sailboats in the bay and off the islet: white triangles that make the
-  // water read as somewhere people actually go.
-  const boats = [[-1700, 1500], [-1300, 2100], [-2100, 1200], [1800, 1900], [2500, 2050], [-900, 1750], [-1950, 1950], [2150, 1600]];
-  for (const [x, z] of boats) {
-    items.push({ kind: 'boat', x, z, y: SEA_LEVEL, scale: 1.05 + hash2(x, z, seed + 23) * 0.55 });
+  for (let i = 0; i < 9; i++) {
+    const x = (rng() - 0.5) * 4200, z = (rng() - 0.5) * 4200;
+    if (terrainHeight(x, z) > -4) continue;
+    boats.push({ x, z, rot: rng() * Math.PI * 2, drift: 0.4 + rng() * 0.7, tone: rng() });
   }
-  // Channel buoys marking the deep water into the bay, blinking at dusk.
-  const buoys = [[-1450, 1300], [-1150, 1650], [-1750, 950], [1950, 2150]];
-  for (const [x, z] of buoys) {
-    items.push({ kind: 'buoy', x, z, y: SEA_LEVEL, scale: 1 });
-  }
-  return items;
-}
-
-// Fair-weather cumulus: a fixed field of clouds drifting slowly east, each a cluster
-// of puffs. The renderer also uses them for soft ground shadows.
-export function cloudField(seed) {
-  const clouds = [];
-  for (let i = 0; i < 46; i += 1) {
-    clouds.push({
-      x: (hash2(i, 1, seed + 31) - 0.5) * WORLD.size * 1.7,
-      z: (hash2(i, 2, seed + 33) - 0.5) * WORLD.size * 1.7,
-      y: 300 + hash2(i, 3, seed + 35) * 260,
-      scale: 90 + hash2(i, 4, seed + 37) * 190,
-      puffs: 4 + Math.floor(hash2(i, 5, seed + 39) * 4),
-      drift: 1.2 + hash2(i, 6, seed + 43) * 2.2,
+  const balloonCols = ['#e8546a', '#f2a541', '#4db6d8', '#9a6ad8', '#5ec86a'];
+  for (let i = 0; i < 5; i++) {
+    balloons.push({
+      x: -900 + rng() * 2000, z: -600 + rng() * 1800, y: 210 + rng() * 130,
+      col: balloonCols[i % balloonCols.length], phase: rng() * Math.PI * 2,
     });
   }
-  return clouds;
+  for (let i = 0; i < 26; i++) {
+    clouds.push({
+      x: (rng() - 0.5) * 7000, z: (rng() - 0.5) * 7000,
+      y: 330 + rng() * 220, s: 90 + rng() * 190, puffs: 3 + Math.floor(rng() * 3), seed: rng() * 100,
+    });
+  }
+  for (let i = 0; i < 8; i++) {
+    buoys.push({ x: 500 + i * 170, z: 300 + Math.sin(i * 1.3) * 90 });
+  }
+  return { trees, houses, boats, balloons, clouds, buoys };
+}
+
+// Ring courses and parcel fields, laid out over recognisable landmarks.
+export function buildCourse(seed) {
+  const rng = makeRng(seed * 31 + 7);
+  const ringPath = [
+    [-260, 150, -300], [-420, 185, 260], [-180, 230, 820], [420, 210, 1080],
+    [980, 180, 760], [1150, 150, 180], [760, 165, -420], [120, 140, -760],
+  ];
+  const rings = ringPath.map(([x, y, z], i) => {
+    const [nx, , nz] = ringPath[(i + 1) % ringPath.length];
+    return {
+      x, y, z, r: 30 - i * 1.1, heading: Math.atan2(nx - x, nz - z),
+      passed: false, threaded: false,
+    };
+  });
+  const fields = [
+    { x: WORLD.village.x + 60, z: WORLD.village.z + 40, r: 55, hit: false },
+    { x: 640, z: 980, r: 55, hit: false },
+    { x: 1250, z: -520, r: 55, hit: false },
+  ];
+  const gates = [
+    [-700, 150, 500], [-150, 110, 1250], [700, 120, 1250],
+    [1450, 110, 500], [1250, 120, -700], [300, 110, -1150],
+  ].map(([x, y, z], i, arr) => {
+    const [nx, , nz] = arr[(i + 1) % arr.length];
+    return { x, y, z, r: 42, heading: Math.atan2(nx - x, nz - z), passed: false, threaded: false };
+  });
+  const thermals = [
+    { x: -300, z: 520, r: 95 }, { x: 700, z: 900, r: 105 },
+    { x: 1080, z: -60, r: 90 }, { x: -80, z: -620, r: 85 },
+  ];
+  void rng;
+  return { rings, fields, gates, thermals };
 }

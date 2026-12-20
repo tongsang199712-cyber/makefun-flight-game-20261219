@@ -1,8 +1,7 @@
-// A tiny static server for game/ (Node 22, standard library only): `node serve.ts`
-// serves the game on http://localhost:8080 so it can be played in a desktop browser.
-// Development convenience only; the entry itself is the static files under game/.
-// Pass --port N to listen elsewhere. Paths are confined to game/ and every response
-// is no-store, so edits show up on the next reload without cache archaeology.
+// A tiny static server for game/ (Node 22, standard library only), so the entry can
+// be played locally without a build step: `node serve.ts` serves game/ on
+// http://localhost:8080. It sends the MIME types a browser game needs and refuses
+// any path outside game/.
 import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
@@ -25,7 +24,6 @@ const MIME: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
-  '.txt': 'text/plain; charset=utf-8',
 };
 
 createServer((request, response) => {
@@ -59,5 +57,5 @@ createServer((request, response) => {
   });
   createReadStream(file).pipe(response);
 }).listen(port, '127.0.0.1', () => {
-  console.log(`Skyline Courier is on http://localhost:${port}`);
+  console.log(`game/ is on http://localhost:${port}`);
 });

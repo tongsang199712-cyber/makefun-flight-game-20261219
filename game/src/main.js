@@ -1,228 +1,154 @@
-// Boot and the one loop. The world advances in fixed 1/60 s steps; the renderer
-// paints the island and the HUD paints the instruments. Screens: title (with a live
-// autopilot flyover behind it), play, paused, crashed and mission complete. The
-// loop pauses itself when the tab hides, and the best score is kept per mission as
-// well as overall.
-//
-// ?seed=N fixes the island and the courses. ?shot=flight|runway|rings|title stages a
-// deterministic scene for screenshots and sets window.__shotReady when painted.
-import { BEST_KEY, BEST_MISSION_KEY, MISSIONS, STEP } from './config.js';
-import { createRandom } from './random.js';
-import {
-  createWorld, EVENT_BUTTER, EVENT_COMPLETE, EVENT_CRASH, EVENT_DROP, EVENT_LAND,
-  EVENT_LOW_FUEL, EVENT_PARCEL_SCORE, EVENT_REFUELLED, EVENT_RING, EVENT_SCRAPE,
-  EVENT_STALL, EVENT_STALL_WARN, EVENT_TAKEOFF, EVENT_THERMAL, EVENT_THREAD,
-} from './world.js';
-import { ACTION_CAMERA, ACTION_CONFIRM, ACTION_MISSION, ACTION_PAUSE, ACTION_RESTART, createInput } from './input.js';
-import { CAMERA_CHASE, CAMERA_COCKPIT, createRenderer, SCREEN_COMPLETE, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { createHud } from './hud.js';
-import { createAudio } from './audio.js';
-import { autopilotInput, objectiveAim, stageShot } from './shots.js';
+// Boot and screen flow: title, three missions, pause, landings, crashes and the
+// deterministic screenshot scenes (?shot=1..4) the entry's images are taken from.
+// Fixed-step physics at 60 Hz; rendering interpolates by frame rate.
 
-const MAX_FRAME = 0.25; // a stalled tab must not fast-forward the sortie
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : 20261219;
+import { STEP, MISSIONS } from './config.js';
+import { createWorld, startMission, stepWorld, dropParcel, takeOff, bestScoreKey } from './world.js';
+import { renderWorld } from './render.js';
+import { drawHud } from './hud.js';
+import { createInput, pollInput } from './input.js';
+import { createAudio, ensureAudio, updateAudio, playEvent } from './audio.js';
 
 const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
 const status = document.getElementById('status');
-const random = createRandom(seed);
-const world = createWorld(random);
-const renderer = createRenderer(canvas, seed);
-const hud = createHud(canvas);
+
+const params = new URLSearchParams(location.search);
+const seed = Number(params.get('seed') || 1) || 1;
+const shot = params.get('shot');
+
+const world = createWorld(seed);
+world.cockpit = false;
+const input = createInput(canvas);
 const audio = createAudio();
+const ui = { selected: 0, bests: [0, 1, 2].map((i) => Number(localStorage.getItem(bestScoreKey(i)) || 0)), touchMode: false };
+let stallBeepAt = 0;
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+function announce(text) { if (status) status.textContent = text; }
+
+function saveBest() {
+  const i = world.missionIndex;
+  if (world.score > ui.bests[i]) {
+    ui.bests[i] = world.score;
+    try { localStorage.setItem(bestScoreKey(i), String(world.score)); } catch { /* private mode */ }
   }
-}
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off; the best score then lasts this visit only.
-  }
-}
-function readMissionBest() {
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem(BEST_MISSION_KEY) ?? '[]');
-    return MISSIONS.map((_, i) => Number.parseInt(parsed[i] ?? '0', 10) || 0);
-  } catch {
-    return MISSIONS.map(() => 0);
-  }
-}
-function saveMissionBest(list) {
-  try {
-    window.localStorage.setItem(BEST_MISSION_KEY, JSON.stringify(list));
-  } catch {
-    // Same fallback as the overall best: this visit only.
-  }
-}
-function announce(text) {
-  if (status) status.textContent = text;
 }
 
-function playEventSounds(events) {
-  if (events & EVENT_THREAD) audio.ring(true, world.state.threadStreak);
-  else if (events & EVENT_RING) audio.ring(false, 0);
-  if (events & EVENT_BUTTER) audio.butter();
-  else if (events & EVENT_LAND) audio.land();
-  if (events & EVENT_TAKEOFF) audio.land();
-  if (events & EVENT_SCRAPE) audio.scrape();
-  if (events & EVENT_CRASH) audio.crash();
-  if (events & EVENT_DROP) audio.drop();
-  if (events & EVENT_PARCEL_SCORE) audio.delivered();
-  if (events & EVENT_REFUELLED) audio.delivered();
-  if (events & EVENT_THERMAL) audio.thermal();
-  if (events & EVENT_LOW_FUEL) audio.lowFuel();
-  if (events & EVENT_COMPLETE) audio.complete();
+function begin(index) {
+  ensureAudio(audio);
+  playEvent(audio, 'click');
+  startMission(world, index);
+  announce(`${MISSIONS[index].name}. ${MISSIONS[index].brief}`);
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  const objective = world.nextObjective();
-  let painted = 0;
-  function paint() {
-    const view = renderer.draw(world.state, { camera: scene.camera, controls: { roll: 0.2, pitch: 0.1 }, events: 0 });
-    hud.draw(world.state, {
-      screen: scene.screen, camera: scene.camera, best: 0,
-      missionIndex: scene.missionIndex, missionBest: [0, 0, 0], objective, usingTouch: false,
-    }, view, renderer.heightAt);
-    painted += 1;
-    // Paint enough frames for the smoothed chase camera to settle onto the
-    // staged heading: three paints leave it halfway turned, and the ring
-    // the scene was composed around projects off-frame. State time is
-    // frozen during staging, so every warm-up frame is identical but for
-    // the camera easing into place.
-    if (painted < 90) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+function handlePresses(pressed) {
+  ui.touchMode = input.touchMode;
+  if (world.phase === 'title') {
+    if (pressed.has('Digit1')) ui.selected = 0;
+    if (pressed.has('Digit2')) ui.selected = 1;
+    if (pressed.has('Digit3')) ui.selected = 2;
+    if (pressed.has('ArrowRight')) ui.selected = (ui.selected + 1) % 3;
+    if (pressed.has('ArrowLeft')) ui.selected = (ui.selected + 2) % 3;
+    if (pressed.has('Enter') || pressed.has('Space') || pressed.has('MouseDown') || pressed.has('TouchTap') || pressed.has('GamepadStart')) begin(ui.selected);
+    return;
   }
-  requestAnimationFrame(paint);
+  if (pressed.has('KeyM')) audio.muted = !audio.muted;
+  if (pressed.has('KeyC')) world.cockpit = !world.cockpit;
+  if (pressed.has('KeyP') || pressed.has('GamepadStart')) {
+    if (world.phase === 'flying') world.phase = 'paused';
+    else if (world.phase === 'paused') world.phase = 'flying';
+  }
+  if (pressed.has('KeyT')) { saveBest(); world.phase = 'title'; world.plane = null; return; }
+  if (pressed.has('KeyR')) { saveBest(); begin(world.missionIndex); return; }
+  if (world.phase === 'flying' && (pressed.has('Space') || pressed.has('GamepadB'))) {
+    if (MISSIONS[world.missionIndex].id === 'parcels') dropParcel(world);
+  }
+  if ((world.phase === 'crashed' || world.phase === 'complete') && (pressed.has('Enter') || pressed.has('Space') || pressed.has('TouchTap'))) {
+    saveBest(); begin(world.missionIndex);
+  }
+  if (world.phase === 'landed' && (pressed.has('Enter') || pressed.has('Space') || pressed.has('TouchTap'))) takeOff(world);
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let camera = CAMERA_CHASE;
-  let missionIndex = 0;
-  let best = readBest();
-  const missionBest = readMissionBest();
-  let accumulator = 0;
+// Deterministic screenshot staging: place the aeroplane in a composed scene and
+// fly it with a steady autopilot input so every render is the same frame.
+function stageShot(n) {
+  if (n === 4) { world.phase = 'title'; return; }
+  if (n === 1) {
+    startMission(world, 0);
+    const p = world.plane;
+    const ring = world.course.rings[1];
+    p.x = ring.x - Math.sin(ring.heading) * 190;
+    p.z = ring.z - Math.cos(ring.heading) * 190;
+    p.y = ring.y + 4;
+    p.heading = ring.heading + 0.06;
+    p.roll = 0.42; p.pitch = 0.05; p.speed = 58; p.throttle = 0.78;
+    world.objectiveIndex = 1;
+    world.course.rings[0].passed = true;
+    world.score = 175; world.streak = 2; world.time = 67;
+    world.popups.push({ text: 'THREADED x2 +200', col: '#ffd94d', t: 1.2, max: 1.5 });
+    world.goBanner = 0;
+  } else if (n === 2) {
+    startMission(world, 2);
+    const p = world.plane;
+    world.objectiveIndex = 6; world.landingMode = true;
+    world.course.gates.forEach((g) => { g.passed = true; });
+    world.score = 420; world.time = 188;
+    p.x = -262; p.z = -905; p.y = 40; p.heading = 0.01;
+    p.roll = 0.02; p.pitch = -0.06; p.speed = 33; p.throttle = 0.3;
+    world.goBanner = 0;
+  } else if (n === 3) {
+    startMission(world, 1);
+    const p = world.plane;
+    const f = world.course.fields[0];
+    p.x = f.x - 320; p.z = f.z - 240; p.y = 128;
+    p.heading = Math.atan2(f.x - p.x, f.z - p.z) + 0.1;
+    p.roll = -0.3; p.pitch = 0.02; p.speed = 46; p.throttle = 0.66;
+    world.score = 300; world.parcelsHit = 1; world.parcelsLeft = 4; world.time = 74;
+    // A parcel just released, falling under its chute ahead of the aeroplane.
+    world.parcels.push({ x: p.x + 36, y: 121, z: p.z + 21, vx: 4, vy: -6, vz: 5, landed: false, score: 0 });
+    world.popups.push({ text: 'BULLSEYE +300', col: '#6fe89a', t: 1.2, max: 1.5 });
+    world.goBanner = 0;
+  }
+  // Warm up so camera, particles and popups settle into the composed frame.
+  const steady = { pitch: 0, roll: 0, throttleDelta: 0, throttleSet: null };
+  for (let i = 0; i < 26; i++) stepWorld(world, steady, STEP);
+  // Re-assert the composed attitude after warm-up drift, and clear the
+  // mission-start callout so the staged frame reads clean.
+  const p = world.plane;
+  world.callout = null;
+  if (n === 1) { p.roll = 0.42; p.pitch = 0.05; p.speed = 52; p.vy = 2.6; }
+  if (n === 2) { p.roll = 0.02; p.pitch = -0.06; p.speed = 33; p.vy = -2.0; }
+  if (n === 3) { p.roll = -0.3; p.pitch = 0.02; p.speed = 46; p.vy = 0.9; }
+}
+
+if (shot) {
+  stageShot(Number(shot) || 1);
+  const cam = renderWorld(ctx, world, 12.5);
+  drawHud(ctx, world, cam, ui);
+  document.title = 'Skyline Courier — shot ready';
+} else {
   let last = performance.now();
-  let stallBeepAt = 0;
-  let completeAt = -1;
-  world.reset(0);
-
-  window.addEventListener('keydown', (event) => {
-    if (event.key.toLowerCase() === 'm') {
-      const muted = audio.toggleMute();
-      announce(muted ? 'Sound off' : 'Sound on');
-    }
-  });
-
-  // A hidden tab should not keep flying: pause the sortie and silence the engine.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused');
-    }
-  });
-
-  function recordScore() {
-    const score = world.state.score;
-    if (score > best) {
-      best = score;
-      saveBest(best);
-    }
-    if (score > missionBest[missionIndex]) {
-      missionBest[missionIndex] = score;
-      saveMissionBest(missionBest);
-    }
-  }
-
-  function startSortie() {
-    audio.ensure();
-    world.reset(missionIndex);
-    screen = SCREEN_PLAY;
-    completeAt = -1;
-    announce('Takeoff: full throttle, rotate past 50 knots');
-  }
-
+  let acc = 0;
+  let time = 0;
   function frame(now) {
     requestAnimationFrame(frame);
-    const dt = Math.min(MAX_FRAME, (now - last) / 1000);
+    const dt = Math.min(0.1, (now - last) / 1000);
     last = now;
-    const controls = input.read();
-    if (controls.actions & ACTION_CAMERA) {
-      camera = camera === CAMERA_CHASE ? CAMERA_COCKPIT : CAMERA_CHASE;
-      announce(camera === CAMERA_COCKPIT ? 'Cockpit view' : 'Chase view');
+    time += dt;
+    const pressed = pollInput(input);
+    handlePresses(pressed);
+    acc += dt;
+    while (acc >= STEP) {
+      stepWorld(world, input, STEP);
+      acc -= STEP;
+      if (world.lastEvent) playEvent(audio, world.lastEvent);
     }
-    if (controls.actions & ACTION_MISSION) missionIndex = controls.missionPick;
-    if (screen === SCREEN_TITLE) {
-      if (controls.actions & ACTION_CONFIRM) startSortie();
-    } else if (screen === SCREEN_PLAY) {
-      if (controls.actions & ACTION_PAUSE) screen = SCREEN_PAUSED;
-      if (controls.actions & ACTION_RESTART) startSortie();
-    } else if (screen === SCREEN_PAUSED) {
-      if (controls.actions & ACTION_PAUSE) screen = SCREEN_PLAY;
-      if (controls.actions & ACTION_RESTART) startSortie();
-    } else if (screen === SCREEN_OVER) {
-      if (controls.actions & ACTION_RESTART || controls.actions & ACTION_CONFIRM) startSortie();
-    } else if (screen === SCREEN_COMPLETE) {
-      if (controls.actions & ACTION_CONFIRM) {
-        missionIndex = (missionIndex + 1) % MISSIONS.length;
-        startSortie();
-      }
-      if (controls.actions & ACTION_RESTART) startSortie();
-    }
-
-    let events = 0;
-    if (screen !== SCREEN_PAUSED) {
-      accumulator += dt;
-      while (accumulator >= STEP) {
-        accumulator -= STEP;
-        if (screen === SCREEN_TITLE || screen === SCREEN_COMPLETE) {
-          const state = world.state;
-          const objective = world.nextObjective();
-          const { aim, aimAlt } = objectiveAim(state, objective);
-          events |= world.step(STEP, autopilotInput(state, aim, aimAlt + 26, 44));
-        } else if (screen === SCREEN_PLAY || screen === SCREEN_OVER) {
-          events |= world.step(STEP, controls);
-        }
-      }
-    }
-    playEventSounds(events);
-    if ((events & (EVENT_STALL | EVENT_STALL_WARN)) && now - stallBeepAt > 900) {
-      stallBeepAt = now;
-      audio.stall();
-    }
-    const state = world.state;
-    if (screen === SCREEN_PLAY && state.crashed) {
-      screen = SCREEN_OVER;
-      recordScore();
-      announce(`Crashed: ${state.crashCause}. Score ${state.score}`);
-    }
-    if (screen === SCREEN_PLAY && state.complete) {
-      if (completeAt < 0) completeAt = state.time;
-      if (state.time - completeAt > 1.4) {
-        screen = SCREEN_COMPLETE;
-        recordScore();
-        announce(`Mission complete. Score ${state.score}`);
-      }
-    }
-    audio.setFlight(state.throttle, state.speed, screen === SCREEN_PLAY || screen === SCREEN_TITLE, state.gust);
-    const view = renderer.draw(state, { camera, controls, events });
-    hud.draw(state, {
-      screen, camera, best, missionIndex, missionBest,
-      objective: world.nextObjective(), usingTouch: controls.usingTouch,
-    }, view, renderer.heightAt);
+    if (world.stall && now - stallBeepAt > 700) { stallBeepAt = now; playEvent(audio, 'stall'); }
+    if (world.phase === 'complete' || world.phase === 'crashed') saveBest();
+    updateAudio(audio, world);
+    const cam = renderWorld(ctx, world, time);
+    drawHud(ctx, world, cam, ui);
   }
   requestAnimationFrame(frame);
+  canvas.focus();
 }
-
-if (shot) runShot(shot);
-else runGame();
